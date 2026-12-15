@@ -1,8 +1,10 @@
 """运行输入和结果；与 HTTP、Profile 配置解析及会话提交解耦。"""
 
 from dataclasses import dataclass
+from typing import Literal
 
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
+from dokkan_agent.domain.tool.models import JsonValue
 from dokkan_agent.domain.conversation.models import (
     AssistantReply,
     ConversationCommand,
@@ -43,11 +45,70 @@ class RunResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolExecutionStarted:
+    """工具开始执行的实时展示事件；不进入模型上下文也不落库。"""
+
+    call_id: str
+    tool_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionFinished:
+    """工具执行结束的实时展示事件；包含成功标记与耗时。"""
+
+    call_id: str
+    tool_name: str
+    success: bool
+    duration_ms: int
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClarificationOption:
+    """问答决策卡片中的单个可点选选项。"""
+
+    label: str
+    reply_text: str
+    description: str | None = None
+    exclusive_group: str | None = None
+    card_icon: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClarificationRequested:
+    """主动中断推理并向前端发送问答决策卡片的事件。"""
+
+    title: str
+    question: str
+    options: tuple[ClarificationOption, ...]
+    allow_custom_input: bool = True
+    selection_mode: str = "single"
+
+
+@dataclass(frozen=True, slots=True)
+class CalculationResultReady:
+    """确定性面板计算结果，供前端以结构化卡片呈现。"""
+
+    calculation_type: Literal["panel"]
+    data: dict[str, JsonValue]
+    parameters: dict[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
 class RunFinished:
     result: RunResult
 
 
-type RunEvent = ContentDelta | ReasoningDelta | UsageReported | RunFinished
+type RunEvent = (
+    ContentDelta
+    | ReasoningDelta
+    | UsageReported
+    | ToolExecutionStarted
+    | ToolExecutionFinished
+    | ClarificationRequested
+    | CalculationResultReady
+    | RunFinished
+)
 
 
 class ModelProtocolError(RuntimeError):

@@ -70,6 +70,10 @@ def map_error(error: Exception) -> ApiError:
     for error_type, status, code, message in ERROR_MAPPINGS:
         matches = isinstance(error, error_type)
         if matches:
+            is_protocol = isinstance(error, ModelProtocolError)
+            if is_protocol:
+                detail_text = str(error)
+                LOGGER.warning("模型协议校验失败 detail=%s", detail_text)
             mapped = ApiError(status, code, message)
             return mapped
     unexpected_type = type(error)

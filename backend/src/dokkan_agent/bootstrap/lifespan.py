@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
@@ -11,7 +11,8 @@ from starlette.types import Lifespan
 
 from dokkan_agent.bootstrap.runtime import create_agent_runner
 from dokkan_agent.bootstrap.services import create_http_services
-from dokkan_agent.bootstrap.settings import LoadedSettings
+from dokkan_agent.bootstrap.settings import DokkanWebSettings, LoadedSettings
+from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient
 from dokkan_agent.infrastructure.memory.migration import migrate_database
 from dokkan_agent.infrastructure.memory.sqlite_repository import SqliteConversationRepository
 from dokkan_agent.infrastructure.provider.openai_compatible import (
@@ -21,6 +22,15 @@ from dokkan_agent.infrastructure.provider.openai_compatible import (
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _build_dokkan_headers(config: DokkanWebSettings) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if config.auth_header_name and config.auth_token:
+        secret = config.auth_token
+        token_value = secret.get_secret_value()
+        headers[config.auth_header_name] = token_value
+    return headers
 
 
 def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport | None) -> Lifespan[FastAPI]:
@@ -41,13 +51,23 @@ def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport 
         provider = settings.provider
         timeout = httpx.Timeout(provider.read_timeout_seconds, connect=provider.connect_timeout_seconds)
         limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
-        http_client = httpx.AsyncClient(timeout=timeout, limits=limits, transport=transport, trust_env=False, follow_redirects=False)
-        async with http_client as client:
+        stack = AsyncExitStack()
+        async with stack:
+            http_client = httpx.AsyncClient(timeout=timeout, limits=limits, transport=transport, trust_env=False, follow_redirects=False)
+            client = await stack.enter_async_context(http_client)
+            dokkan_client: DokkanWebClient | None = None
+            dokkan_cfg = settings.dokkan_web
+            if dokkan_cfg is not None:
+                dokkan_timeout = httpx.Timeout(dokkan_cfg.read_timeout_seconds, connect=dokkan_cfg.connect_timeout_seconds)
+                dokkan_http = httpx.AsyncClient(timeout=dokkan_timeout, limits=limits, trust_env=False, follow_redirects=False)
+                managed_dokkan_http = await stack.enter_async_context(dokkan_http)
+                dokkan_headers = _build_dokkan_headers(dokkan_cfg)
+                dokkan_client = DokkanWebClient(managed_dokkan_http, dokkan_cfg.base_url, dokkan_headers)
             secret = provider.api_key
             api_key = secret.get_secret_value()
             options = ProviderOptions(provider.base_url, api_key, provider.include_stream_usage, provider.max_attempts)
             gateway = OpenAICompatibleGateway(client, options)
-            runner = create_agent_runner(gateway, catalog)
+            runner = create_agent_runner(gateway, catalog, dokkan_client)
             app.state.services = create_http_services(settings, repository, runner)
             app.state.started = True
             try:

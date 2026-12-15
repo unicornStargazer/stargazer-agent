@@ -7,11 +7,18 @@ from typing import cast
 from fastapi import APIRouter, Request
 
 from dokkan_agent.application.conversation.service import PreparedConversation
+from dokkan_agent.application.runtime.models import (
+    CalculationResultReady,
+    ClarificationRequested,
+    ToolExecutionFinished,
+    ToolExecutionStarted,
+)
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
 from dokkan_agent.domain.conversation.models import AssistantReply
 from dokkan_agent.interfaces.http.error_mapper import map_error
 from dokkan_agent.interfaces.http.schemas import (
     ChatResponse,
+    CalculationResultResponse,
     DeleteHistoryResponse,
     HistoryResponse,
     MessageResponse,
@@ -21,10 +28,15 @@ from dokkan_agent.interfaces.http.schemas import (
 )
 from dokkan_agent.interfaces.http.services import get_services
 from dokkan_agent.interfaces.http.sse import (
+    CalculationResultEvent,
     ChunkEvent,
+    ClarificationEvent,
+    ClarificationOptionDto,
     DoneEvent,
     ErrorEvent,
     ReasoningEvent,
+    ToolEndEvent,
+    ToolStartEvent,
     UsageEvent,
     encode_event,
 )
@@ -85,10 +97,14 @@ async def chat(request: Request) -> ChatResponse:
     services = get_services(request)
     conversations = services.conversations
     command = body.to_command()
-    operation = conversations.chat(command)
-    reply = await until_disconnect(request, operation)
-    message = MessageResponse.from_reply(reply)
-    response = ChatResponse(message=message)
+    operation = conversations.chat_with_calculations(command)
+    chat_result = await until_disconnect(request, operation)
+    message = MessageResponse.from_reply(chat_result.reply)
+    calculation_results: list[CalculationResultResponse] = []
+    for item in chat_result.calculation_results:
+        result_card = CalculationResultResponse(calculation_type=item.calculation_type, data=item.data, parameters=item.parameters)
+        calculation_results.append(result_card)
+    response = ChatResponse(message=message, calculation_results=calculation_results)
     return response
 
 
@@ -106,6 +122,7 @@ async def stream_chat(request: Request) -> ConversationStreamingResponse:
 
 
 async def _stream_events(prepared: PreparedConversation) -> AsyncGenerator[bytes, None]:
+    """将 Agent 运行事件转码为稳定的 SSE 前端协议。"""
     try:
         stream = prepared.stream()
         stream_context = aclosing(stream)
@@ -132,6 +149,38 @@ async def _stream_events(prepared: PreparedConversation) -> AsyncGenerator[bytes
                     usage_response = TokenUsageResponse(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, reasoning_tokens=usage.reasoning_tokens, total_tokens=usage.total_tokens)
                     usage_event = UsageEvent(usage=usage_response)
                     encoded = encode_event(usage_event)
+                    yield encoded
+                    continue
+                is_tool_start = isinstance(event, ToolExecutionStarted)
+                if is_tool_start:
+                    tool_started = cast(ToolExecutionStarted, event)
+                    start_event = ToolStartEvent(call_id=tool_started.call_id, tool_name=tool_started.tool_name)
+                    encoded = encode_event(start_event)
+                    yield encoded
+                    continue
+                is_tool_end = isinstance(event, ToolExecutionFinished)
+                if is_tool_end:
+                    tool_finished = cast(ToolExecutionFinished, event)
+                    end_event = ToolEndEvent(call_id=tool_finished.call_id, tool_name=tool_finished.tool_name, success=tool_finished.success, duration_ms=tool_finished.duration_ms, error_code=tool_finished.error_code)
+                    encoded = encode_event(end_event)
+                    yield encoded
+                    continue
+                is_clarification = isinstance(event, ClarificationRequested)
+                if is_clarification:
+                    clarify = cast(ClarificationRequested, event)
+                    option_dtos: list[ClarificationOptionDto] = []
+                    for opt in clarify.options:
+                        dto = ClarificationOptionDto(label=opt.label, reply_text=opt.reply_text, description=opt.description, exclusive_group=opt.exclusive_group, card_icon=opt.card_icon)
+                        option_dtos.append(dto)
+                    clarify_event = ClarificationEvent(title=clarify.title, question=clarify.question, options=option_dtos, allow_custom_input=clarify.allow_custom_input, selection_mode=clarify.selection_mode)
+                    encoded = encode_event(clarify_event)
+                    yield encoded
+                    continue
+                is_calculation_result = isinstance(event, CalculationResultReady)
+                if is_calculation_result:
+                    calculation = cast(CalculationResultReady, event)
+                    result_event = CalculationResultEvent(calculation_type=calculation.calculation_type, data=calculation.data, parameters=calculation.parameters)
+                    encoded = encode_event(result_event)
                     yield encoded
                     continue
                 is_reply = isinstance(event, AssistantReply)

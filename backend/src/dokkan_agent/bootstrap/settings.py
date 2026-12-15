@@ -19,7 +19,8 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 type NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-type ProfileId = Annotated[NonEmptyText, StringConstraints(pattern=r"^[a-zA-Z0-9_-]+$")]
+# 允许字母、数字、下划线、连字符以及单个点号分隔（如 deepseek-v4.1），同时拦截 .. 与路径分隔符。
+type ProfileId = Annotated[NonEmptyText, StringConstraints(max_length=128, pattern=r"^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$")]
 type PositiveSafeInt = Annotated[int, Field(gt=0, le=9_007_199_254_740_991)]
 
 
@@ -124,14 +125,36 @@ class RuntimeSettings(FileSettings):
     max_context_characters: PositiveSafeInt = 128_000
 
 
+class DokkanWebSettings(FileSettings):
+    """可选的 dokkan-web 只读数据与计算服务配置；不配置时仅启用内置 Skill 工具。"""
+
+    base_url: NonEmptyText
+    connect_timeout_seconds: Annotated[int, Field(ge=1, le=30)] = 5
+    read_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = 15
+    auth_header_name: NonEmptyText | None = None
+    auth_token: SecretStr | None = Field(default=None, repr=False)
+
+    @field_validator("base_url")
+    @classmethod
+    def require_http_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("dokkanWeb.baseUrl 必须是 HTTP(S) 地址")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("dokkanWeb.baseUrl 不能包含凭据、查询参数或片段")
+        normalized = value.rstrip("/")
+        return normalized
+
+
 class Settings(FileSettings):
-    """兼容既有配置层级；runtime 可省略，并与模型 Profile 独立。"""
+    """兼容既有配置层级；runtime 与 dokkanWeb 均可省略。"""
 
     server: ServerSettings
     storage: StorageSettings
     provider: ProviderSettings
     agents: AgentSettings
     skills_directory: NonEmptyText | None = None
+    dokkan_web: DokkanWebSettings | None = None
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
 
 

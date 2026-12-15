@@ -1,5 +1,10 @@
 {
   "skillsDirectory": "examples/skills",
+  "dokkanWeb": {
+    "baseUrl": "http://127.0.0.1:8989/dokkan",
+    "connectTimeoutSeconds": 5,
+    "readTimeoutSeconds": 15
+  },
   "server": { "host": "127.0.0.1", "port": 3001 },
   "storage": { "databasePath": "data/development.sqlite" },
   "provider": {

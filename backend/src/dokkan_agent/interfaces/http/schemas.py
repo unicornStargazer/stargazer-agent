@@ -13,6 +13,7 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 from dokkan_agent.domain.conversation.models import AssistantReply, ConversationCommand
+from dokkan_agent.domain.tool.models import JsonValue
 
 # 与现有 JavaScript trim 一致，保留 UTF-16 长度限制，避免迁移后 emoji 边界变化。
 JS_WHITESPACE = (
@@ -20,8 +21,9 @@ JS_WHITESPACE = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
+# 允许字母、数字、下划线、连字符以及单个点号分隔（如 deepseek-v4.1），同时拦截 .. 与路径分隔符。
 type Identifier = Annotated[
-    str, StringConstraints(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
+    str, StringConstraints(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$")
 ]
 type TokenCount = Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
 
@@ -121,8 +123,15 @@ class MessageResponse(HttpModel):
         return response
 
 
+class CalculationResultResponse(HttpModel):
+    calculation_type: Literal["panel"]
+    data: dict[str, JsonValue]
+    parameters: dict[str, JsonValue]
+
+
 class ChatResponse(HttpModel):
     message: MessageResponse
+    calculation_results: list[CalculationResultResponse] = Field(default_factory=list)
 
 
 class HistoryResponse(HttpModel):

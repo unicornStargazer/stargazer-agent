@@ -5,13 +5,14 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import dataclass
 
 import anyio
 
 from dokkan_agent.application.conversation.history import complete_turns
 from dokkan_agent.application.conversation.profiles import ProfileCatalog
 from dokkan_agent.application.conversation.session_locks import SessionLease, SessionLocks
-from dokkan_agent.application.runtime.models import RunFinished, RunInput
+from dokkan_agent.application.runtime.models import CalculationResultReady, RunFinished, RunInput
 from dokkan_agent.application.runtime.runner import AgentRunner
 from dokkan_agent.domain.agent.budget import RunLimits
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
@@ -29,7 +30,15 @@ from dokkan_agent.domain.conversation.models import (
 from dokkan_agent.domain.conversation.ports import ConversationRepository, HistoryMessage
 
 LOGGER = logging.getLogger(__name__)
-type ConversationEvent = ContentDelta | ReasoningDelta | UsageReported | AssistantReply
+type ConversationEvent = ContentDelta | ReasoningDelta | UsageReported | CalculationResultReady | AssistantReply
+
+
+@dataclass(frozen=True, slots=True)
+class ChatResult:
+    """非流式聊天响应中用于立即渲染的附加确定性计算卡片。"""
+
+    reply: AssistantReply
+    calculation_results: tuple[CalculationResultReady, ...] = ()
 
 
 class PreparedConversation:
@@ -206,14 +215,27 @@ class ConversationService:
             raise
 
     async def chat(self, command: ConversationCommand) -> AssistantReply:
+        """执行非流式聊天，并保持原有只返回文本答复的接口。"""
+        chat_result = await self.chat_with_calculations(command)
+        reply = chat_result.reply
+        return reply
+
+    async def chat_with_calculations(self, command: ConversationCommand) -> ChatResult:
+        """执行非流式对话并保留本轮产生的结构化面板结果。"""
         prepared = await self.prepare(command)
         stream = prepared.stream()
         closing = aclosing(stream)
+        calculation_results: list[CalculationResultReady] = []
         async with closing as events:
             async for event in events:
                 match event:
+                    case CalculationResultReady():
+                        calculation = event
+                        calculation_results.append(calculation)
                     case AssistantReply():
-                        return event
+                        attached_calculations = tuple(calculation_results)
+                        result = ChatResult(event, attached_calculations)
+                        return result
         raise RuntimeError("会话未完成")
 
     async def history(self, session_id: str) -> tuple[HistoryMessage, ...]:
