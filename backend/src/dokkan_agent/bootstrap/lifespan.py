@@ -9,9 +9,11 @@ import httpx
 from fastapi import FastAPI
 from starlette.types import Lifespan
 
+from dokkan_agent.bootstrap.logging_config import configure_logging
 from dokkan_agent.bootstrap.runtime import create_agent_runner
 from dokkan_agent.bootstrap.services import create_http_services
 from dokkan_agent.bootstrap.settings import DokkanWebSettings, LoadedSettings
+from dokkan_agent.domain.agent.ports import ModelGateway
 from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient
 from dokkan_agent.infrastructure.memory.migration import migrate_database
 from dokkan_agent.infrastructure.memory.sqlite_repository import SqliteConversationRepository
@@ -19,6 +21,8 @@ from dokkan_agent.infrastructure.provider.openai_compatible import (
     OpenAICompatibleGateway,
     ProviderOptions,
 )
+from dokkan_agent.infrastructure.provider.responses_gateway import OpenAIResponsesGateway
+from dokkan_agent.infrastructure.provider.router import MultiProviderGateway
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
 
 LOGGER = logging.getLogger(__name__)
@@ -36,6 +40,7 @@ def _build_dokkan_headers(config: DokkanWebSettings) -> dict[str, str]:
 def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport | None) -> Lifespan[FastAPI]:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        configure_logging()
         settings = loaded.settings
         # 先校验 Skill 再打开库，错误部署不应留下数据库迁移副作用。
         if loaded.skills_directory:
@@ -48,13 +53,26 @@ def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport 
         repository = SqliteConversationRepository(loaded.database_path)
         recovered = await repository.recover_interrupted()
         LOGGER.info("会话存储就绪 interrupted_requests=%d", recovered)
-        provider = settings.provider
-        timeout = httpx.Timeout(provider.read_timeout_seconds, connect=provider.connect_timeout_seconds)
+        providers = settings.resolved_providers()
+        default_provider_id = settings.resolved_default_provider_id()
+        provider_count = len(providers)
         limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
         stack = AsyncExitStack()
         async with stack:
-            http_client = httpx.AsyncClient(timeout=timeout, limits=limits, transport=transport, trust_env=False, follow_redirects=False)
-            client = await stack.enter_async_context(http_client)
+            gateways: dict[str, ModelGateway] = {}
+            provider_items = providers.items()
+            for provider_id, provider in provider_items:
+                timeout = httpx.Timeout(provider.read_timeout_seconds, connect=provider.connect_timeout_seconds)
+                http_client = httpx.AsyncClient(timeout=timeout, limits=limits, transport=transport, trust_env=False, follow_redirects=False)
+                client = await stack.enter_async_context(http_client)
+                secret = provider.api_key
+                api_key = secret.get_secret_value()
+                options = ProviderOptions(provider.base_url, api_key, provider.include_stream_usage, provider.max_attempts)
+                if provider.wire_api == "responses":
+                    gateways[provider_id] = OpenAIResponsesGateway(client, options)
+                else:
+                    gateways[provider_id] = OpenAICompatibleGateway(client, options)
+            gateway = MultiProviderGateway(gateways, default_provider_id)
             dokkan_client: DokkanWebClient | None = None
             dokkan_cfg = settings.dokkan_web
             if dokkan_cfg is not None:
@@ -63,12 +81,12 @@ def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport 
                 managed_dokkan_http = await stack.enter_async_context(dokkan_http)
                 dokkan_headers = _build_dokkan_headers(dokkan_cfg)
                 dokkan_client = DokkanWebClient(managed_dokkan_http, dokkan_cfg.base_url, dokkan_headers)
-            secret = provider.api_key
-            api_key = secret.get_secret_value()
-            options = ProviderOptions(provider.base_url, api_key, provider.include_stream_usage, provider.max_attempts)
-            gateway = OpenAICompatibleGateway(client, options)
             runner = create_agent_runner(gateway, catalog, dokkan_client)
             app.state.services = create_http_services(settings, repository, runner)
+            descriptors = catalog.descriptors()
+            count = len(descriptors)
+            server = settings.server
+            LOGGER.info('Agent 启动就绪 host=%s port=%d skills=%d dokkan_web=%s db=%s providers=%d default_provider=%s', server.host, server.port, count, dokkan_client is not None, loaded.database_path, provider_count, default_provider_id)
             app.state.started = True
             try:
                 yield

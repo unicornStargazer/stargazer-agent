@@ -14,8 +14,9 @@ from dokkan_agent.interfaces.http.services import HttpServices
 def create_http_services(settings: Settings, repository: ConversationRepository, runner: AgentRunner) -> HttpServices:
     run_profiles: list[RunProfile] = []
     public_profiles: list[ProfileResponse] = []
+    default_provider_id = settings.resolved_default_provider_id()
     for profile in settings.agents.profiles:
-        run_profile = _run_profile(profile)
+        run_profile = _run_profile(profile, default_provider_id)
         run_profiles.append(run_profile)
         public_profile = ProfileResponse(id=profile.id, name=profile.name, model=profile.model)
         public_profiles.append(public_profile)
@@ -30,6 +31,7 @@ def create_http_services(settings: Settings, repository: ConversationRepository,
     return services
 
 
-def _run_profile(profile: ProfileSettings) -> RunProfile:
-    run_profile = RunProfile(profile.id, profile.model, profile.system_prompt, profile.history_limit, profile.supports_tools)
+def _run_profile(profile: ProfileSettings, default_provider_id: str) -> RunProfile:
+    provider_id = profile.provider_id or default_provider_id
+    run_profile = RunProfile(profile.id, profile.model, profile.system_prompt, profile.history_limit, profile.supports_tools, provider_id, profile.reasoning_effort)
     return run_profile

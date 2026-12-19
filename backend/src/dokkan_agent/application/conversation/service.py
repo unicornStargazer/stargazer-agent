@@ -21,7 +21,8 @@ from dokkan_agent.application.runtime.models import (
     ToolExecutionStarted,
 )
 from dokkan_agent.application.runtime.runner import AgentRunner
-from dokkan_agent.domain.agent.budget import RunLimits
+from dokkan_agent.domain.agent.budget import BudgetExceeded, RunLimits
+from dokkan_agent.domain.agent.errors import ModelUnavailableError
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
 from dokkan_agent.domain.conversation.errors import (
     ConversationStorageError,
@@ -112,7 +113,12 @@ class PreparedConversation:
         except Exception as error:
             error_type = type(error)
             code = error_type.__name__
-            LOGGER.warning("会话运行失败 session=%s request=%s error_type=%s", request.command.session_id, request.command.request_id, code)
+            has_safe_detail = isinstance(error, (BudgetExceeded, ModelUnavailableError))
+            if has_safe_detail:
+                detail = str(error)
+                LOGGER.warning("会话运行失败 session=%s request=%s error_type=%s detail=%s", request.command.session_id, request.command.request_id, code, detail)
+            else:
+                LOGGER.warning("会话运行失败 session=%s request=%s error_type=%s", request.command.session_id, request.command.request_id, code)
             lease = self._lease
             entry = lease.entry
             command = request.command
@@ -217,6 +223,9 @@ class ConversationService:
             request = RunInput(command, profile, history, last_calc_state, working_memory)
             if replay is None:
                 await repository.begin_request(command, profile.id)
+                turns = len(history)
+                length = len(command.message)
+                LOGGER.info('会话请求开始 session=%s request=%s mode=%s profile=%s history_turns=%d msg_len=%d', command.session_id, command.request_id, command.mode, profile.id, turns, length)
             prepared = PreparedConversation(self, lease, request, replay)
             return prepared
         except BaseException:

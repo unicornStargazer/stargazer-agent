@@ -20,7 +20,11 @@ DEFAULT_SA_NODES = {0: 0, 55: 6, 100: 15}
 
 # 面板求值契约中的特殊别名和嵌套字段。
 LEADER_KEYS = {'sub_leader_atk_pct': 'friendLeaderAtkPct', 'sub_leader_def_pct': 'friendLeaderDefPct'}
-MANUAL_FIELDS = {'supportAtkPct', 'supportDefPct', 'itemAtkPct', 'itemDefPct', 'itemDrPct', 'enemyDefDownPct', 'enemyCritDefIgnorePct'}
+MANUAL_FIELDS = {
+    'postSupportAtkPct', 'postSupportDefPct', 'saSupportAtkPct', 'saSupportDefPct',
+    'activeSupportAtkPct', 'activeSupportDefPct', 'domainSupportAtkPct', 'domainSupportDefPct',
+    'supportAtkPct', 'supportDefPct', 'itemAtkPct', 'itemDefPct', 'itemDrPct', 'enemyDefDownPct', 'enemyCritDefIgnorePct',
+}
 DAMAGE_FIELDS = {'bossMapId', 'battleNumber', 'phaseNumber', 'enemyAttackPanel', 'enemyBaseNormalAtk', 'enemyBaseSuperAtk', 'enemySuperAtkRaisePct', 'enemyHasSuperedThisTurn', 'enemyMechanismBoostPcts', 'enemyPropType', 'enemyAttackType', 'enemyCritical', 'mode'}
 BOSS_FOCUSES = {'taken', 'dealt'}
 # 未指定伤害方向时按承伤求值。
@@ -37,15 +41,16 @@ class CalcPanelParameters(ToolParameters):
     """仅声明用户选择的条件，未指定的默认值由求值服务解析。"""
 
     patch_previous: bool = False
+    primary_super_skill_id: Annotated[int | None, Field(ge=1, description='选用协同/联动/条件必杀作为首动主必杀时传入其 skillId（来自 get_card_detail.extraSupers）')] = None
     clear_boss: bool = Field(default=False, description='仅沿用上轮卡片条件、清除上轮 Boss 承伤/伤害条件时传 true')
     card_id: Annotated[int | None, Field(ge=1)] = None
     state_key: Literal['base', 'eza', 'seza'] | None = None
     potential_percent: Annotated[int | None, Field(ge=0, le=100)] = None
     sa_boost_nodes: Annotated[int | None, Field(ge=0, le=15, description='满破默认 15，55% 默认 6，0% 默认 0')] = None
-    potential_aa_level: Annotated[int | None, Field(ge=0, le=35)] = None
-    potential_crit_level: Annotated[int | None, Field(ge=0, le=35)] = None
-    skill_orb_atk: int | None = None
-    skill_orb_def: int | None = None
+    potential_aa_level: Annotated[int | None, Field(ge=0, le=35, description='潜力连击等级（含连击技能玉；每级 +2% 追击概率）')] = None
+    potential_crit_level: Annotated[int | None, Field(ge=0, le=35, description='潜力暴击等级（含暴击技能玉；每级 +2% 暴击概率）')] = None
+    skill_orb_atk: int | None = Field(default=None, description='技能玉/珠子提供的攻击白值加成（如「+900攻珠子」传 900）')
+    skill_orb_def: int | None = Field(default=None, description='技能玉/珠子提供的防御白值加成（如「+400防珠子」传 400）')
     leader_atk_pct: float | None = None
     sub_leader_atk_pct: float | None = None
     leader_def_pct: float | None = None
@@ -58,16 +63,27 @@ class CalcPanelParameters(ToolParameters):
     disabled_effect_ids: list[str] | None = None
     effect_stacks: dict[str, int] | None = None
     sa_stack_count: int | None = None
+    sa_def_stack_count: Annotated[int | None, Field(ge=0, description='行动前已叠加的跨回合必杀叠防层数（例如前 4 回合每回合 2 发追击叠防则传 8）；属常驻必杀防御乘区，动前即可吃到，0 表示行动前无叠防')] = None
+    pre_action_effect_ids: list[str] | None = Field(default=None, description='行动前已从前序回合触发并保留的持续被动编号（isForever=true 或持续 >=2 回合，如 6回合内）；传 [] 表示行动前均未触发')
+    pre_action_effect_stacks: dict[str, int] | None = Field(default=None, description='行动前已叠加的永久/多回合被动层数（键为 effectId）；不传时第 3 回合及以后默认延续已启用层数，第 1 回合默认 0')
     include_active_skill: bool | None = None
-    active_domain_ids: list[int] | None = None
+    active_domain_ids: list[int] | None = Field(default=None, description='主卡自身开启的领域 ID 列表（来自 get_card_detail.domains）；队友/外部领域传 domain_support_atk_pct / domain_support_def_pct')
     counter_count: int | None = None
-    support_atk_pct: float | None = None
-    support_def_pct: float | None = None
-    item_atk_pct: float | None = None
-    item_def_pct: float | None = None
-    item_dr_pct: float | None = None
-    enemy_def_down_pct: float | None = None
-    enemy_crit_def_ignore_pct: float | None = None
+    support_atk_pct: float | None = Field(default=None, description='前置被动辅助 ATK%（如队友「我方全体/某类别 ATK+50%」，无需先手）')
+    support_def_pct: float | None = Field(default=None, description='前置被动辅助 DEF%（无需先手）')
+    post_support_atk_pct: float | None = Field(default=None, description='后置被动辅助 ATK%（攻击/必杀/受击触发的队友增益；须辅助在主卡前行动或跨回合持续）')
+    post_support_def_pct: float | None = Field(default=None, description='后置被动辅助 DEF%（须辅助在主卡前行动或跨回合持续，动前即在后置乘区生效）')
+    sa_support_atk_pct: float | None = Field(default=None, description='队友必杀辅助 ATK%（须辅助在主卡前放必杀或 ≥2 回合跨回合，直接加到必杀乘区无惩罚）')
+    sa_support_def_pct: float | None = Field(default=None, description='队友必杀辅助 DEF%（须辅助在主卡前放必杀或 ≥2 回合跨回合，动前即在必杀防御乘区生效）')
+    active_support_atk_pct: float | None = Field(default=None, description='队友主动技辅助 ATK%（独立主动乘区，与自身主动加算）')
+    active_support_def_pct: float | None = Field(default=None, description='队友主动技辅助 DEF%（独立主动乘区，全时段生效）')
+    domain_support_atk_pct: float | None = Field(default=None, description='队友领域辅助 ATK%（独立领域乘区）')
+    domain_support_def_pct: float | None = Field(default=None, description='队友领域辅助 DEF%（独立领域乘区）')
+    item_atk_pct: float | None = Field(default=None, description='道具攻击加成%（独立道具乘区）')
+    item_def_pct: float | None = Field(default=None, description='道具防御加成%（独立道具乘区）')
+    item_dr_pct: float | None = Field(default=None, description='道具减伤%（与被动减伤加算，如维斯 40、依卡洛斯 35）')
+    enemy_def_down_pct: float | None = Field(default=None, description='敌方必杀施加的降防%（在必杀防御乘区扣除）')
+    enemy_crit_def_ignore_pct: float | None = Field(default=None, description='敌方暴击直接扣除我方最终防御的百分比（0~100）')
     mode: Literal['DEALT', 'TAKEN', 'BOTH'] | None = None
     boss_map_id: int | None = None
     enemy_attack_panel: float | None = None
@@ -462,6 +478,11 @@ def create_dokkan_calc_tools(client: DokkanWebClient) -> tuple[ExecutableTool, .
         return output
 
     panel_desc = '以 card_id 和战斗档案中的语义条件计算面板。按提问设置 display_focus：扛必杀/承伤传 taken，防御/站位传 defense，输出传 attack，打伤害传 dealt，全面面板传 both。仅同卡同场景局部微调时传 patch_previous=true。从测 Boss 切回纯面板时用 patch_previous=false 重新起算，或传 display_focus=both/attack/defense 且不填 Boss 参数，自动清除上轮 Boss。'
+    panel_desc += '若用户触发协同/条件必杀，传 primary_super_skill_id 重算。'
+    panel_desc += '跨回合必杀叠防层数传 sa_def_stack_count（与攻击叠层 sa_stack_count 独立）。'
+    panel_desc += '永久（isForever）或多回合（>=2回合）的后置被动若前序回合已触发，下一次登场动前仍在后置乘区生效，可用 pre_action_effect_ids / pre_action_effect_stacks 显式指定。'
+    panel_desc += '同队计算只针对主卡传入：共享链接传 active_link_ids，5 类队友辅助分别传 support_*/post_support_*/sa_support_*/active_support_*/domain_support_*。'
+    panel_desc += '技能玉白值传 skill_orb_atk/skill_orb_def，自身领域传 active_domain_ids，道具减伤传 item_dr_pct。'
     damage_desc = (
         "调用 dokkan-web 伤害引擎，单次调用即可同时计算我方造成伤害、动前承受伤害（pre_action_defense_panel）与动后承受伤害（player_defense_panel）。"
         "按提问方向设置 display_focus：扛必杀/承伤传 taken，防御传 defense，输出传 attack，伤害传 dealt。每轮通常只需调用 1 次。"

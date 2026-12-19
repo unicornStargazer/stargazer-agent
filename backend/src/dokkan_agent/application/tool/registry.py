@@ -8,6 +8,7 @@ from typing import cast
 from pydantic import ValidationError
 
 from dokkan_agent.application.runtime.context import RunContext
+from dokkan_agent.application.runtime.tool_projector import project_tool_result_for_model
 from dokkan_agent.application.tool.function_tool import ExecutableTool
 from dokkan_agent.domain.agent.budget import BudgetExceeded
 from dokkan_agent.domain.skill.errors import SkillAccessError
@@ -54,12 +55,13 @@ class ToolRegistry:
         budget.consume_tool_execution()
         result = await self._execute_registered(call, context)
         try:
-            encoded = serialize_tool_result(result)
+            serialize_tool_result(result)
         except (ValueError, TypeError, RecursionError):
             result = self._failure(call, ToolErrorCode.EXECUTION_FAILED, "工具输出格式无效。")
-            encoded = serialize_tool_result(result)
-        # 显式激活也经此入口，统一按实际披露的完整 JSON 计费，避免漏算或重复计费。
-        characters = len(encoded)
+        # 按模型实际接收的投影结果计费。
+        projected = project_tool_result_for_model(result)
+        projected_encoded = serialize_tool_result(projected)
+        characters = len(projected_encoded)
         budget.consume_disclosure(characters)
         return result
 

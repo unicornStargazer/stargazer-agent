@@ -1,6 +1,7 @@
 """上下文构造：L1、完整历史、本轮用户和显式激活；不调模型或持久化。"""
 
 import json
+import logging
 from dataclasses import asdict, replace
 
 from dokkan_agent.application.runtime.context import RunContext
@@ -15,10 +16,16 @@ from dokkan_agent.domain.agent.models import MessageRole, ModelMessage
 from dokkan_agent.domain.memory.models import SessionWorkingMemory
 from dokkan_agent.domain.tool.models import ToolCall, ToolDefinition, ToolResult
 
+LOGGER = logging.getLogger(__name__)
+
 # 仅展示微调所需的语义字段，完整请求留在会话计算态中。
 CALC_SUMMARY_FIELDS = (
     "cardId", "stateKey", "potentialPercent", "saBoostNodes", "linkPreset", "activeLinkIds",
     "turnPhaseKey", "enabledEffectIds", "disabledEffectIds", "effectStacks", "saStackCount",
+    "saDefStackCount",
+    "primarySuperSkillId",
+    "preActionEffectIds", "preActionEffectStacks", "manualAdjustments",
+    "skillOrbAtk", "skillOrbDef", "activeDomainIds", "potentialAaLevel", "potentialCritLevel",
 )
 
 MESSAGES_PER_TURN = 2
@@ -175,14 +182,23 @@ class ContextBuilder:
         current.extend(preloaded)
         self.ensure_size(prefix + current, context)
         history = self._select_history(request, prefix + current, context)
+        names = ','.join(plan.preload_skills)
+        preload = names or 'none'
+        definitions = _visible_tools(self._tools, plan)
+        count = len(definitions)
+        total = len(history)
+        summarized = total > 0 and history[0].role == MessageRole.SYSTEM
+        kept = total - 1 if summarized else total
+        LOGGER.info('意图路由与上下文 intent=%s reason=%s preload=%s tools=%d history_kept=%d summarized=%s', plan.intent.value, plan.reason, preload, count, kept, summarized)
         return prefix + history + current
 
     def ensure_size(self, messages: list[ModelMessage], context: RunContext) -> None:
         tools = self._tools
         definitions = _visible_tools(tools, context.routing_plan)
         size = context_characters(messages, definitions)
-        if size > context.budget.limits.max_context_characters:
-            raise BudgetExceeded("本轮模型上下文字符预算已耗尽。")
+        limit = context.budget.limits.max_context_characters
+        if size > limit:
+            raise BudgetExceeded(f"本轮模型上下文字符预算已耗尽（当前 {size} / 上限 {limit}）。")
 
     async def _explicit_activations(self, message: str, context: RunContext) -> list[ModelMessage]:
         skills = self._skills

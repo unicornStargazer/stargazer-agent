@@ -6,11 +6,13 @@ from pathlib import Path
 import uvicorn
 
 from dokkan_agent.bootstrap.application import BACKEND_ROOT, create_app
+from dokkan_agent.bootstrap.logging_config import configure_logging
 from dokkan_agent.bootstrap.settings import ConfigurationError, LoadedSettings
 
 
 def main() -> None:
     """支持 python -m dokkan_agent.main；实际监听参数只来自 JSON 文件。"""
+    configure_logging()
     parser = argparse.ArgumentParser(description="Dokkan Agent Python 后端")
     parser.add_argument("--config", type=Path, help="配置文件；默认 config/stargazer-agent.json，相对路径以后端根为基准")
     parser.add_argument("--backend-root", "--project-root", dest="backend_root", type=Path, default=BACKEND_ROOT, help="后端根目录；配置与数据相对该目录解析，旧 --project-root 为同义参数")

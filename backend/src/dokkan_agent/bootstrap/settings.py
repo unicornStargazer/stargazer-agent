@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -48,6 +48,7 @@ class ProviderSettings(FileSettings):
 
     api_key: SecretStr = Field(repr=False)
     base_url: NonEmptyText
+    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
     include_stream_usage: bool
     connect_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = 10
     read_timeout_seconds: Annotated[int, Field(ge=1, le=600)] = 60
@@ -84,8 +85,10 @@ class ProfileSettings(FileSettings):
     system_prompt: NonEmptyText | None = None
     history_limit: PositiveSafeInt | None = None
     supports_tools: bool = True
+    provider_id: ProfileId | None = None
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
 
-    @field_validator("history_limit", "system_prompt", mode="before")
+    @field_validator("history_limit", "system_prompt", "provider_id", "reasoning_effort", mode="before")
     @classmethod
     def reject_explicit_null(cls, value: object) -> object:
         # 默认值可以表示未提供；JSON 明确给 null 与旧 TS 一样视为配置错误。
@@ -151,11 +154,42 @@ class Settings(FileSettings):
 
     server: ServerSettings
     storage: StorageSettings
-    provider: ProviderSettings
+    provider: ProviderSettings | None = None
+    providers: dict[ProfileId, ProviderSettings] | None = None
+    default_provider_id: ProfileId | None = None
     agents: AgentSettings
     skills_directory: NonEmptyText | None = None
     dokkan_web: DokkanWebSettings | None = None
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
+
+    @model_validator(mode="after")
+    def validate_providers(self) -> Self:
+        if (self.provider is None) == (self.providers is None):
+            raise ValueError("provider 与 providers 必须且只能配置其一")
+        if self.providers == {}:
+            raise ValueError("providers 不能为空")
+        providers = self.resolved_providers()
+        if self.default_provider_id is not None and self.default_provider_id not in providers:
+            raise ValueError("defaultProviderId 必须引用已配置的供应商")
+        for profile in self.agents.profiles:
+            if profile.provider_id is not None and profile.provider_id not in providers:
+                raise ValueError(f"模型 {profile.id} 的 providerId 必须引用已配置的供应商")
+        return self
+
+    def resolved_providers(self) -> dict[str, ProviderSettings]:
+        if self.provider is not None:
+            return {"default": self.provider}
+        assert self.providers is not None
+        providers = dict(self.providers)
+        return providers
+
+    def resolved_default_provider_id(self) -> str:
+        if self.default_provider_id is not None:
+            return self.default_provider_id
+        providers = self.resolved_providers()
+        provider_ids = iter(providers)
+        first_id = next(provider_ids)
+        return first_id
 
 
 @dataclass(frozen=True, slots=True)

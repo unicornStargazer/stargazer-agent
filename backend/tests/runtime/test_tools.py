@@ -302,6 +302,47 @@ async def test_new_card_uses_semantic_defaults_not_previous_conditions(dokkan: D
     assert context.calc_state == {**expected, 'ki': 24}
 
 
+async def test_panel_maps_orbs_domains_and_potential(dokkan: DokkanFixture) -> None:
+    """校验技能玉、领域与潜力字段映射。"""
+    _, _, post = dokkan
+    arguments: dict[str, JsonValue] = {
+        'card_id': 42,
+        'skill_orb_atk': 900, 'skill_orb_def': 400, 'active_domain_ids': [7],
+        'potential_aa_level': 12, 'potential_crit_level': 15,
+    }
+    expected = {
+        'cardId': 42, 'skillOrbAtk': 900, 'skillOrbDef': 400, 'activeDomainIds': [7],
+        'potentialAaLevel': 12, 'potentialCritLevel': 15,
+    }
+    post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
+    await invoke(dokkan, 'calc_card_panel', arguments)
+    post.assert_awaited_once_with('/agent/calc/evaluate', expected)
+
+
+async def test_panel_maps_all_support_groups(dokkan: DokkanFixture) -> None:
+    """校验五类队友辅助均进入手动调整。"""
+    _, _, post = dokkan
+    arguments: dict[str, JsonValue] = {
+        'card_id': 42,
+        'support_atk_pct': 1, 'support_def_pct': 2,
+        'post_support_atk_pct': 3, 'post_support_def_pct': 4,
+        'sa_support_atk_pct': 5, 'sa_support_def_pct': 6,
+        'active_support_atk_pct': 7, 'active_support_def_pct': 8,
+        'domain_support_atk_pct': 9, 'domain_support_def_pct': 10,
+    }
+    adjustments = {
+        'supportAtkPct': 1, 'supportDefPct': 2,
+        'postSupportAtkPct': 3, 'postSupportDefPct': 4,
+        'saSupportAtkPct': 5, 'saSupportDefPct': 6,
+        'activeSupportAtkPct': 7, 'activeSupportDefPct': 8,
+        'domainSupportAtkPct': 9, 'domainSupportDefPct': 10,
+    }
+    expected = {'cardId': 42, 'manualAdjustments': adjustments}
+    post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
+    await invoke(dokkan, 'calc_card_panel', arguments)
+    post.assert_awaited_once_with('/agent/calc/evaluate', expected)
+
+
 async def test_panel_groups_adjustments_and_damage_and_maps_friend_leader(dokkan: DokkanFixture) -> None:
     """校验完整求值请求，禁止分组字段重复出现在顶层。"""
     _, _, post = dokkan
@@ -357,6 +398,8 @@ async def test_patch_potential_only_replaces_default_nodes(dokkan: DokkanFixture
     if explicit is not None:
         changes['sa_boost_nodes'] = explicit
     expected = {'cardId': 42, 'potentialPercent': 55, 'saBoostNodes': expected_nodes}
+    changes['primary_super_skill_id'] = 77
+    expected['primarySuperSkillId'] = 77
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
     await invoke(dokkan, 'calc_card_panel', changes)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
@@ -526,6 +569,33 @@ async def test_patch_keeps_previous_boss_when_continuing_taken_focus(dokkan: Dok
     expected = {'cardId': 42, 'potentialPercent': 55, 'saBoostNodes': 6, 'damageCheck': check}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
     await invoke(dokkan, 'calc_card_panel', {'patch_previous': True, 'potential_percent': 55, 'display_focus': 'taken'})
+    post.assert_awaited_once_with('/agent/calc/evaluate', expected)
+
+
+@pytest.mark.parametrize('count', [0, 8])
+async def test_panel_maps_defense_stacks_independently(dokkan: DokkanFixture, count: int) -> None:
+    _, _, post = dokkan
+    expected = {'cardId': 42, 'saStackCount': 4, 'saDefStackCount': count}
+    post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
+    params = {'card_id': 42, 'sa_stack_count': 4, 'sa_def_stack_count': count}
+    await invoke(dokkan, 'calc_card_panel', params)
+    post.assert_awaited_once_with('/agent/calc/evaluate', expected)
+
+
+PRE_ACTION_CASES = [
+    ({'pre_action_effect_ids': []}, {'preActionEffectIds': []}),
+    ({'pre_action_effect_ids': ['p-12']}, {'preActionEffectIds': ['p-12']}),
+    ({'pre_action_effect_stacks': {'p-12': 1}}, {'preActionEffectStacks': {'p-12': 1}}),
+]
+
+
+@pytest.mark.parametrize('inputs, mapped', PRE_ACTION_CASES)
+async def test_panel_maps_pre_action_effects(dokkan: DokkanFixture, inputs: dict, mapped: dict) -> None:
+    _, _, post = dokkan
+    expected = {'cardId': 42, **mapped}
+    post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
+    params = {'card_id': 42, **inputs}
+    await invoke(dokkan, 'calc_card_panel', params)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
 
 

@@ -1,6 +1,8 @@
 """官方 OpenAI SDK 请求适配；保留有界 SSE 校验和领域事件协议。"""
 
 import asyncio
+import logging
+import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -14,6 +16,17 @@ from dokkan_agent.infrastructure.provider.request_encoder import encode_request
 from dokkan_agent.infrastructure.provider.sdk_transport import SharedClientTransport
 from dokkan_agent.infrastructure.provider.sse_reader import read_sse_data
 from dokkan_agent.infrastructure.provider.stream_decoder import CompletionDecoder
+
+
+LOGGER = logging.getLogger(__name__)
+MS_PER_SECOND = 1000
+
+
+def _elapsed_ms(start: float) -> int:
+    end = time.monotonic()
+    elapsed = end - start
+    duration = int(elapsed * MS_PER_SECOND)
+    return duration
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +56,9 @@ class OpenAICompatibleGateway:
         emitted = False
         attempts = range(self._options.max_attempts)
         for attempt in attempts:
+            number = attempt + 1
+            start = time.monotonic()
+            LOGGER.info('模型请求发起 model=%s attempt=%d/%d', request.model, number, self._options.max_attempts)
             try:
                 payload = encode_request(request, self._options.include_stream_usage)
                 streaming = self._streaming
@@ -60,12 +76,15 @@ class OpenAICompatibleGateway:
                             emitted = True
                             yield event
                         if decoder.done:
-                            return
-                    events = decoder.complete_at_eof()
-                    for event in events:
-                        emitted = True
-                        yield event
-                    return
+                            break
+                    else:
+                        events = decoder.complete_at_eof()
+                        for event in events:
+                            emitted = True
+                            yield event
+                duration = _elapsed_ms(start)
+                LOGGER.info('模型流完成 model=%s attempt=%d duration_ms=%d', request.model, number, duration)
+                return
             except APIStatusError as error:
                 status = error.status_code
                 transient = status == 429 or 500 <= status < 600
@@ -73,10 +92,13 @@ class OpenAICompatibleGateway:
                     tools_requested = bool(request.tools)
                     _raise_upstream_error(error, tools_requested)
             except (APIConnectionError, httpx.TransportError):
+                status = None
                 if emitted or attempt + 1 >= self._options.max_attempts:
                     raise ModelUnavailableError("模型连接失败或超时。") from None
             except APIError:
                 raise ModelUnavailableError("模型上游请求失败。") from None
+            duration = _elapsed_ms(start)
+            LOGGER.warning('模型请求重试 model=%s attempt=%d status=%s duration_ms=%d', request.model, number, status, duration)
             await asyncio.sleep(0.2 * (attempt + 1))
         raise ModelUnavailableError("模型暂时不可用。")
 

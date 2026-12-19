@@ -1,5 +1,7 @@
 """单 Agent 有界循环；只处理统一模型事件和工具结果，不硬编码领域 Skill 流程。"""
 
+import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -8,7 +10,7 @@ from copy import deepcopy
 
 from dokkan_agent.application.runtime.aggregation import RunAggregation
 from dokkan_agent.application.runtime.context import RunContext
-from dokkan_agent.application.runtime.context_builder import ContextBuilder, _visible_tools, tool_result_message
+from dokkan_agent.application.runtime.context_builder import ContextBuilder, _visible_tools, context_characters, tool_result_message
 from dokkan_agent.application.runtime.intent_router import TurnIntent
 from dokkan_agent.application.runtime.memory_harvester import harvest_tool_result, record_pending_clarification
 from dokkan_agent.application.runtime.model_call import ModelCallCollector
@@ -39,9 +41,31 @@ from dokkan_agent.domain.conversation.models import AssistantReply
 from dokkan_agent.domain.memory.models import SessionWorkingMemory
 from dokkan_agent.domain.tool.models import ToolCall, ToolResult
 
+LOGGER = logging.getLogger(__name__)
+LOG_TEXT_LIMIT = 160
+SAFE_NUMERIC_ARGS = ('cardId', 'card_id', 'page', 'pageSize', 'limit', 'offset')
 CLARIFICATION_TOOL_NAME = "ask_user_clarification"
 CARD_ID_PATTERN = re.compile(r"\b(\d{6,8})\b")
 TITLE_ICON_PREFIX = "title:"
+
+
+def _argument_preview(arguments: str) -> str:
+    # 未校验参数可能含凭据，不回退到原文。
+    try:
+        data = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return '[invalid]'
+    mapping = isinstance(data, dict)
+    if not mapping:
+        return '[redacted]'
+    safe = {}
+    for key in SAFE_NUMERIC_ARGS:
+        value = data.get(key)
+        numeric = isinstance(value, int)
+        if numeric:
+            safe[key] = value
+    preview = json.dumps(safe)
+    return preview[:LOG_TEXT_LIMIT]
 
 
 def _record_card_icon(record: object, icon_map: dict[str, str]) -> None:
@@ -237,7 +261,11 @@ class AgentRunner:
             state = ModelCallCollector(context, aggregate, used_call_ids)
             model_messages = tuple(compacted_messages)
             definitions = _visible_tools(tools, context.routing_plan)
-            model_request = ModelRequest(request.profile.model, model_messages, definitions)
+            model_request = ModelRequest(request.profile.model, model_messages, definitions, request.profile.provider_id, request.profile.reasoning_effort)
+            chars = context_characters(compacted_messages, definitions)
+            message_count = len(model_messages)
+            tool_count = len(definitions)
+            LOGGER.info('模型调用开始 model=%s call=%d messages=%d tools=%d chars=%d', model_request.model, budget.model_calls, message_count, tool_count, chars)
             stream = model.stream(model_request)
             closing = aclosing(stream)
             async with closing as events:
@@ -273,6 +301,8 @@ class AgentRunner:
                 elapsed = finished_at - started_at
                 duration_ms = int(elapsed * 1000)
                 error_code = tool_result.error.code.value if tool_result.error else None
+                preview = _argument_preview(call.arguments)
+                LOGGER.info('工具执行完成 tool=%s ok=%s duration_ms=%d error=%s args=%s', call.name, tool_result.success, duration_ms, error_code, preview)
                 tool_finished = ToolExecutionFinished(call.id, call.name, tool_result.success, duration_ms, error_code)
                 yield tool_finished
                 if tool_result.success:
@@ -284,6 +314,10 @@ class AgentRunner:
                 if call.name == CLARIFICATION_TOOL_NAME and tool_result.success:
                     clarification = _extract_clarification(tool_result.payload, card_icons)
                     if clarification is not None:
+                        option_count = len(clarification.options)
+                        lines = clarification.title[:LOG_TEXT_LIMIT].splitlines()
+                        title = ' '.join(lines)
+                        LOGGER.info('触发澄清中断 title=%s options=%d mode=%s', title, option_count, clarification.selection_mode)
                         record_pending_clarification(clarification, memory)
                         yield clarification
                         existing_content = "".join(aggregate.contents)

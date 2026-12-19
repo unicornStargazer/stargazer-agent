@@ -16,7 +16,7 @@ class RunLimits:
     max_activated_skills: int = 4
     max_resource_reads: int = 8
     max_resource_characters: int = 16_000
-    max_disclosure_characters: int = 64_000
+    max_disclosure_characters: int = 128_000
     max_context_characters: int = 128_000
 
     def __post_init__(self) -> None:
@@ -57,10 +57,10 @@ class RunBudget:
     def consume_disclosure(self, characters: int) -> None:
         total = self.disclosure_characters + characters
         if total > self.limits.max_disclosure_characters:
-            raise BudgetExceeded("本轮工具与指令披露字符预算已耗尽。")
+            raise BudgetExceeded(f"本轮工具与指令披露字符预算已耗尽（预计 {total} / 上限 {self.limits.max_disclosure_characters}）。")
         self.disclosure_characters = total
 
     @staticmethod
     def _require_available(current: int, maximum: int, label: str) -> None:
         if current >= maximum:
-            raise BudgetExceeded(f"本轮{label}预算已耗尽。")
+            raise BudgetExceeded(f"本轮{label}预算已耗尽（当前 {current} / 上限 {maximum}）。")

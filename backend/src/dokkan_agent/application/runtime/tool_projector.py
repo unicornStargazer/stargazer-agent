@@ -30,6 +30,13 @@ def _strip_steps(group: JsonValue, fields: tuple[str, ...]) -> None:
 def _project_data(name: str, data: dict[str, JsonValue]) -> None:
     if name == 'calc_card_panel':
         _strip_steps(data, PANEL_RESULTS)
+        attacks = data.get('superAttacks')
+        is_list = isinstance(attacks, list)
+        if is_list:
+            for item in attacks:
+                is_attack = isinstance(item, dict)
+                if is_attack:
+                    _strip_steps(item, ('panelResult',))
         defense = data.get('defenseBreakdown')
         damage = data.get('damageResult')
         _strip_steps(defense, DEFENSE_RESULTS)

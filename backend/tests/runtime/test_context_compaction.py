@@ -23,8 +23,10 @@ def test_panel_tool_projection_strips_steps_and_parameters_without_mutating_ui_p
     phases = ('preAction', 'preActionOnHit', 'postActionGuaranteed', 'postActionMax')
     damages = ('takenResult', 'preActionTakenResult', 'dealtResult')
     steps = ['详细计算过程' * 200]
+    primary = {'skillId': 77, 'role': 'PRIMARY', 'name': '协同作战', 'conditionDescription': '有贝吉塔'}
     data = {
         'attackResult': {'finalValue': 900, 'steps': steps},
+        'superAttacks': [{**primary, 'panelResult': {'finalValue': 900, 'steps': steps}}],
         'defenseResult': {'finalValue': 500, 'steps': steps},
         'defenseBreakdown': {key: {'finalValue': 300, 'steps': steps} for key in phases},
         'damageResult': {key: {'finalValue': 100, 'steps': steps} for key in damages},
@@ -36,6 +38,7 @@ def test_panel_tool_projection_strips_steps_and_parameters_without_mutating_ui_p
     projected = project_tool_result_for_model(result)
     expected = {
         **data, 'attackResult': {'finalValue': 900}, 'defenseResult': {'finalValue': 500},
+        'superAttacks': [{**primary, 'panelResult': {'finalValue': 900}}],
         'defenseBreakdown': {key: {'finalValue': 300} for key in phases},
         'damageResult': {key: {'finalValue': 100} for key in damages},
     }
