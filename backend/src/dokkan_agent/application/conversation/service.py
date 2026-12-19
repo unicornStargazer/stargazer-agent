@@ -12,7 +12,14 @@ import anyio
 from dokkan_agent.application.conversation.history import complete_turns
 from dokkan_agent.application.conversation.profiles import ProfileCatalog
 from dokkan_agent.application.conversation.session_locks import SessionLease, SessionLocks
-from dokkan_agent.application.runtime.models import CalculationResultReady, RunFinished, RunInput
+from dokkan_agent.application.runtime.models import (
+    CalculationResultReady,
+    ClarificationRequested,
+    RunFinished,
+    RunInput,
+    ToolExecutionFinished,
+    ToolExecutionStarted,
+)
 from dokkan_agent.application.runtime.runner import AgentRunner
 from dokkan_agent.domain.agent.budget import RunLimits
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
@@ -30,7 +37,7 @@ from dokkan_agent.domain.conversation.models import (
 from dokkan_agent.domain.conversation.ports import ConversationRepository, HistoryMessage
 
 LOGGER = logging.getLogger(__name__)
-type ConversationEvent = ContentDelta | ReasoningDelta | UsageReported | CalculationResultReady | AssistantReply
+type ConversationEvent = ContentDelta | ReasoningDelta | UsageReported | ToolExecutionStarted | ToolExecutionFinished | ClarificationRequested | CalculationResultReady | AssistantReply
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +88,14 @@ class PreparedConversation:
                 async for event in events:
                     match event:
                         case RunFinished():
-                            await repository.commit_reply(request.command, event.result.reply)
+                            # 回复与变更后的语义请求一起提交，普通聊天不刷新计算态。
+                            state = event.result.updated_calc_state
+                            if state == request.last_calc_state:
+                                state = None
+                            memory = event.result.updated_working_memory
+                            if memory == request.working_memory:
+                                memory = None
+                            await repository.commit_reply(request.command, event.result.reply, state, memory)
                             self._settled = True
                             now = time.monotonic()
                             duration_ms = int((now - self._started_at) * 1000)
@@ -193,10 +207,14 @@ class ConversationService:
                     profile_id = await repository.get_profile(command.session_id)
                 profile = profiles.select(profile_id)
             history: tuple[ConversationTurn, ...] = ()
-            if not replay:
+            last_calc_state = None
+            working_memory = None
+            if replay is None:
                 messages = await repository.history(command.session_id)
                 history = complete_turns(messages)
-            request = RunInput(command, profile, history)
+                last_calc_state = await repository.get_calc_state(command.session_id)
+                working_memory = await repository.get_working_memory(command.session_id)
+            request = RunInput(command, profile, history, last_calc_state, working_memory)
             if replay is None:
                 await repository.begin_request(command, profile.id)
             prepared = PreparedConversation(self, lease, request, replay)

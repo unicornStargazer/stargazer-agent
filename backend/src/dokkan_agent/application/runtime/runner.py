@@ -1,19 +1,20 @@
 """单 Agent 有界循环；只处理统一模型事件和工具结果，不硬编码领域 Skill 流程。"""
 
-import json
 import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from typing import cast
+from copy import deepcopy
 
 from dokkan_agent.application.runtime.aggregation import RunAggregation
 from dokkan_agent.application.runtime.context import RunContext
-from dokkan_agent.application.runtime.context_builder import ContextBuilder, tool_result_message
+from dokkan_agent.application.runtime.context_builder import ContextBuilder, _visible_tools, tool_result_message
+from dokkan_agent.application.runtime.intent_router import TurnIntent
+from dokkan_agent.application.runtime.memory_harvester import harvest_tool_result, record_pending_clarification
 from dokkan_agent.application.runtime.model_call import ModelCallCollector
 from dokkan_agent.application.runtime.models import (
-    ClarificationOption,
     CalculationResultReady,
+    ClarificationOption,
     ClarificationRequested,
     ModelProtocolError,
     RunEvent,
@@ -23,6 +24,7 @@ from dokkan_agent.application.runtime.models import (
     ToolExecutionFinished,
     ToolExecutionStarted,
 )
+from dokkan_agent.application.runtime.tool_projector import compact_superseded_tool_messages
 from dokkan_agent.application.tool.registry import ToolRegistry
 from dokkan_agent.domain.agent.budget import RunBudget, RunLimits
 from dokkan_agent.domain.agent.errors import ModelCapabilityError
@@ -34,7 +36,8 @@ from dokkan_agent.domain.agent.models import (
 )
 from dokkan_agent.domain.agent.ports import ModelGateway
 from dokkan_agent.domain.conversation.models import AssistantReply
-from dokkan_agent.domain.tool.models import JsonValue, ToolCall, ToolResult
+from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.tool.models import ToolCall, ToolResult
 
 CLARIFICATION_TOOL_NAME = "ask_user_clarification"
 CARD_ID_PATTERN = re.compile(r"\b(\d{6,8})\b")
@@ -43,24 +46,21 @@ TITLE_ICON_PREFIX = "title:"
 
 def _record_card_icon(record: object, icon_map: dict[str, str]) -> None:
     """从单张卡片数据中记录 cardId 与称号对应的头像地址。"""
-    is_dict = isinstance(record, dict)
-    if not is_dict:
-        return
-    raw_id = record.get("cardId")
-    raw_icon = record.get("cardIcon")
-    icon_ok = isinstance(raw_icon, str)
-    if raw_id is None or not icon_ok:
-        return
+    match record:
+        case {"cardId": raw_id, "cardIcon": str() as raw_icon, **metadata} if raw_id is not None:
+            raw_title = metadata.get("title")
+        case _:
+            return
     icon_url = raw_icon.strip()
     if not icon_url:
         return
     card_id = str(raw_id)
     icon_map[card_id] = icon_url
-    raw_title = record.get("title")
-    title_ok = isinstance(raw_title, str)
-    if not title_ok:
-        return
-    title_text = raw_title.strip()
+    match raw_title:
+        case str():
+            title_text = raw_title.strip()
+        case _:
+            return
     title_len = len(title_text)
     if title_len >= 2:
         icon_map[f"{TITLE_ICON_PREFIX}{title_text}"] = icon_url
@@ -68,32 +68,21 @@ def _record_card_icon(record: object, icon_map: dict[str, str]) -> None:
 
 def _collect_card_icons(tool_name: str, payload: object, icon_map: dict[str, str]) -> None:
     """收集本轮查卡工具返回中的卡片头像，供澄清选项自动回填。"""
-    is_card_tool = tool_name in {"search_cards", "get_card_detail"}
-    is_dict = isinstance(payload, dict)
-    if not (is_card_tool and is_dict):
-        return
-    data = payload.get("data")
-    data_is_dict = isinstance(data, dict)
-    if not data_is_dict:
-        return
-    if tool_name == "get_card_detail":
-        _record_card_icon(data, icon_map)
-        return
-    items = data.get("items")
-    items_is_list = isinstance(items, list)
-    if not items_is_list:
-        return
-    for item in items:
-        _record_card_icon(item, icon_map)
+    match tool_name, payload:
+        case "get_card_detail", {"data": data}:
+            _record_card_icon(data, icon_map)
+        case "search_cards", {"data": {"items": list() as items}}:
+            for item in items:
+                _record_card_icon(item, icon_map)
 
 
 def _resolve_option_icon(raw_icon: object, candidates: tuple[str, ...], icon_map: dict[str, str]) -> str | None:
     """优先使用显式头像，否则按 cardId 或卡片称号从本轮查卡结果自动匹配。"""
-    icon_ok = isinstance(raw_icon, str)
-    if icon_ok:
-        cleaned = raw_icon.strip()
-        if cleaned:
-            return cleaned
+    match raw_icon:
+        case str():
+            cleaned = raw_icon.strip()
+            if cleaned:
+                return cleaned
     if not icon_map:
         return None
     for text in candidates:
@@ -117,19 +106,12 @@ def _resolve_option_icon(raw_icon: object, candidates: tuple[str, ...], icon_map
 
 def _extract_clarification(payload: object, icon_map: dict[str, str] | None = None) -> ClarificationRequested | None:
     """校验澄清工具输出并构造前端所需的选择事件。"""
-    is_dict = isinstance(payload, dict)
-    if not is_dict:
-        return None
-    title = payload.get("title")
-    question = payload.get("question")
-    raw_options = payload.get("options")
-    allow_custom = payload.get("allow_custom_input", True)
-    selection_mode = payload.get("selection_mode", "single")
-    title_ok = isinstance(title, str)
-    question_ok = isinstance(question, str)
-    options_ok = isinstance(raw_options, list)
-    if not (title_ok and question_ok and options_ok):
-        return None
+    match payload:
+        case {"title": str() as title, "question": str() as question, "options": list() as raw_options, **settings}:
+            allow_custom = settings.get("allow_custom_input", True)
+            selection_mode = settings.get("selection_mode", "single")
+        case _:
+            return None
     icons = icon_map if icon_map is not None else {}
     options: list[ClarificationOption] = []
     for item in raw_options:
@@ -162,40 +144,24 @@ def _extract_clarification(payload: object, icon_map: dict[str, str] | None = No
 
 
 def _calculation_result_event(call: ToolCall, result: ToolResult) -> CalculationResultReady | None:
-    """提取成功的面板计算输出与调用参数，生成前端结果卡片事件。"""
-    is_panel_call = call.name == "calc_card_panel"
-    tool_success = result.success
-    result_payload = result.payload
-    payload_is_dict = isinstance(result_payload, dict)
-    if not is_panel_call or not tool_success or not payload_is_dict:
+    """提取成功的面板或伤害输出与调用参数，生成前端结果卡片事件。"""
+    if call.name not in {"calc_card_panel", "calc_battle_damage"} or not result.success:
         return None
-    payload = cast(dict[str, JsonValue], result_payload)
-    success_value = payload.get("ok")
-    is_success = success_value is True
-    raw_data = payload.get("data")
-    data_is_dict = isinstance(raw_data, dict)
-    if not is_success or not data_is_dict:
-        return None
-    raw_card_data = cast(dict[str, JsonValue], raw_data)
-    has_attack = "attackResult" in raw_card_data
-    has_defense = "defenseBreakdown" in raw_card_data
-    has_panel_output = has_attack or has_defense
-    if not has_panel_output:
-        return None
-    raw_parameters = payload.get("parameters")
-    parameters_are_dict = isinstance(raw_parameters, dict)
-    if not parameters_are_dict:
-        try:
-            raw_parameters = json.loads(call.arguments)
-        except (json.JSONDecodeError, TypeError):
+    match result.payload:
+        case {"ok": True, "data": dict() as data, "parameters": dict() as parameters}:
+            if call.name == "calc_card_panel":
+                if "attackResult" not in data and "defenseBreakdown" not in data:
+                    return None
+                event = CalculationResultReady(calculation_type="panel", data=data, parameters=parameters)
+                return event
+            valid_keys = {"takenResult", "preActionTakenResult", "dealtResult"}
+            matching_keys = valid_keys.intersection(data)
+            if not matching_keys:
+                return None
+            event = CalculationResultReady(calculation_type="damage", data=data, parameters=parameters)
+            return event
+        case _:
             return None
-    parameters_are_dict = isinstance(raw_parameters, dict)
-    if not parameters_are_dict:
-        return None
-    card_data = raw_card_data
-    calculation_parameters = cast(dict[str, JsonValue], raw_parameters)
-    event = CalculationResultReady(calculation_type="panel", data=card_data, parameters=calculation_parameters)
-    return event
 
 
 def _format_clarification_summary(event: ClarificationRequested) -> str:
@@ -206,6 +172,15 @@ def _format_clarification_summary(event: ClarificationRequested) -> str:
         lines.append(f"{idx}. {option.label}{suffix}")
     summary = "\n".join(lines)
     return summary
+
+
+def _finish_run(reply: AssistantReply, context: RunContext) -> RunFinished:
+    """正常答复和主动澄清都提交本轮最后一次成功计算的语义请求。"""
+    budget = context.budget
+    activated_skills = tuple(context.activated_skills)
+    result = RunResult(reply, budget.model_calls, budget.tool_executions, activated_skills, updated_calc_state=context.calc_state, updated_working_memory=context.working_memory)
+    finished = RunFinished(result)
+    return finished
 
 
 class AgentRunner:
@@ -234,19 +209,34 @@ class AgentRunner:
         if definitions and not request.profile.supports_tools:
             raise ModelCapabilityError("所选模型未启用工具能力。")
         budget = RunBudget(limits)
-        context = RunContext(budget)
+        calc_state = deepcopy(request.last_calc_state)
+        if request.working_memory is not None:
+            memory = deepcopy(request.working_memory)
+        elif calc_state:
+            memory = SessionWorkingMemory.from_legacy_calc_state(calc_state)
+        else:
+            memory = SessionWorkingMemory()
+        memory.turn_index += 1
+        context = RunContext(budget, calc_state=calc_state, working_memory=memory)
         builder = self._builder
         messages = await builder.build(request, context)
+        plan = context.routing_plan
+        if plan:
+            intent = plan.intent
+            if intent == TurnIntent.FOLLOWUP_TWEAK:
+                intent = TurnIntent.BOSS_CHECK if plan.effective_boss_check else TurnIntent.PURE_PANEL
+            memory.last_intent = intent.value
         aggregate = RunAggregation(limits.max_context_characters)
         used_call_ids = {call.id for message in messages for call in message.tool_calls}
         card_icons: dict[str, str] = {}
         model = self._model
         while True:
-            builder.ensure_size(messages, context)
+            compacted_messages = compact_superseded_tool_messages(messages)
+            builder.ensure_size(compacted_messages, context)
             budget.consume_model_call()
             state = ModelCallCollector(context, aggregate, used_call_ids)
-            model_messages = tuple(messages)
-            definitions = tools.definitions()
+            model_messages = tuple(compacted_messages)
+            definitions = _visible_tools(tools, context.routing_plan)
             model_request = ModelRequest(request.profile.model, model_messages, definitions)
             stream = model.stream(model_request)
             closing = aclosing(stream)
@@ -265,10 +255,9 @@ class AgentRunner:
                 usage_event = UsageReported(confirmed_usage)
                 yield usage_event
             if not state.calls:
+                memory.pending_clarification = None
                 reply = aggregate.reply()
-                activated_skills = tuple(context.activated_skills)
-                result = RunResult(reply, budget.model_calls, budget.tool_executions, activated_skills)
-                finished_event = RunFinished(result)
+                finished_event = _finish_run(reply, context)
                 yield finished_event
                 return
             contents = "".join(state.contents)
@@ -284,9 +273,10 @@ class AgentRunner:
                 elapsed = finished_at - started_at
                 duration_ms = int(elapsed * 1000)
                 error_code = tool_result.error.code.value if tool_result.error else None
-                finished_event = ToolExecutionFinished(call.id, call.name, tool_result.success, duration_ms, error_code)
-                yield finished_event
+                tool_finished = ToolExecutionFinished(call.id, call.name, tool_result.success, duration_ms, error_code)
+                yield tool_finished
                 if tool_result.success:
+                    harvest_tool_result(call.name, tool_result.payload, memory)
                     _collect_card_icons(call.name, tool_result.payload, card_icons)
                 calculation_event = _calculation_result_event(call, tool_result)
                 if calculation_event is not None:
@@ -294,6 +284,7 @@ class AgentRunner:
                 if call.name == CLARIFICATION_TOOL_NAME and tool_result.success:
                     clarification = _extract_clarification(tool_result.payload, card_icons)
                     if clarification is not None:
+                        record_pending_clarification(clarification, memory)
                         yield clarification
                         existing_content = "".join(aggregate.contents)
                         visible_content = existing_content.strip()
@@ -303,9 +294,7 @@ class AgentRunner:
                         final_reasoning = reasoning_text if reasoning_text else None
                         final_usage = aggregate.usage()
                         clarify_reply = AssistantReply(final_content, final_reasoning, final_usage)
-                        activated_skills = tuple(context.activated_skills)
-                        result = RunResult(clarify_reply, budget.model_calls, budget.tool_executions, activated_skills)
-                        finished = RunFinished(result)
+                        finished = _finish_run(clarify_reply, context)
                         yield finished
                         return
                 message = tool_result_message(tool_result)

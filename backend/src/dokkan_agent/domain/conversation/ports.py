@@ -9,6 +9,8 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     RequestStatus,
 )
+from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.tool.models import JsonValue
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,8 +46,20 @@ class ConversationRepository(Protocol):
 
     async def begin_request(self, command: ConversationCommand, profile_id: str) -> None: ...
 
-    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply) -> None:
-        """在同一事务保存两条消息、Profile 和可重放结果；不得部分成功。"""
+    async def get_calc_state(self, session_id: str) -> dict[str, JsonValue] | None:
+        """读取最近一次计算语义请求，未保存时返回 None。"""
+        ...
+
+    async def save_calc_state(self, session_id: str, state: dict[str, JsonValue]) -> None:
+        """独立替换已有会话的计算态。"""
+        ...
+
+    async def get_working_memory(self, session_id: str) -> SessionWorkingMemory | None: ...
+
+    async def save_working_memory(self, session_id: str, memory: SessionWorkingMemory) -> None: ...
+
+    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: dict[str, JsonValue] | None = None, working_memory: SessionWorkingMemory | None = None) -> None:
+        """原子保存消息、Profile、可重放结果、计算态和工作记忆；None 保留原值。"""
         ...
 
     async def fail_request(self, command: ConversationCommand, status: RequestStatus, error_code: str) -> None: ...

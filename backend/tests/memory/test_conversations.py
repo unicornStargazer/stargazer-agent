@@ -3,6 +3,7 @@ import asyncio
 import sqlite3
 from collections.abc import AsyncGenerator
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -15,11 +16,13 @@ from dokkan_agent.domain.agent.budget import RunLimits
 from dokkan_agent.domain.agent.errors import ModelUnavailableError
 from dokkan_agent.domain.agent.models import (
     ContentDelta,
+    MessageRole,
     ModelCompleted,
     ModelEvent,
     ModelRequest,
     ReasoningDelta,
     TokenUsage,
+    ToolCallReady,
     UsageReported,
 )
 from dokkan_agent.domain.conversation.errors import (
@@ -33,6 +36,8 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     RequestStatus,
 )
+from dokkan_agent.domain.tool.models import JsonValue, ToolCall
+from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient
 from dokkan_agent.infrastructure.memory.migration import migrate_database
 from dokkan_agent.infrastructure.memory.sqlite_repository import SqliteConversationRepository
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
@@ -78,12 +83,12 @@ class ControlledModel:
             self.closed += 1
 
 
-def build_service(repository: SqliteConversationRepository, model: ControlledModel) -> ConversationService:
+def build_service(repository: SqliteConversationRepository, model: ControlledModel, client: DokkanWebClient | None = None) -> ConversationService:
     run_profile = RunProfile('a', 'model-a')
     run_profile_2 = RunProfile('b', 'model-b')
     profiles = ProfileCatalog((run_profile, run_profile_2), 'a')
     catalog = FilesystemSkillCatalog(())
-    generated_runner = create_agent_runner(model, catalog)
+    generated_runner = create_agent_runner(model, catalog, client)
     run_limits = RunLimits()
     service = ConversationService(repository, generated_runner, profiles, run_limits)
     return service
@@ -318,3 +323,119 @@ async def test_abandoned_prepared_request_can_release_without_starting_generator
     assert record and record.status == RequestStatus.INTERRUPTED
     assert service.locks._entries == {}
     assert model.requests == []
+
+
+async def test_calc_state_failure_rolls_back_reply_profile_and_request(tmp_path: Path) -> None:
+    database = tmp_path / 'atomic.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    first = ConversationCommand('s', 'r1', '首算')
+    reply = AssistantReply('面板')
+    original: dict[str, JsonValue] = {'cardId': 42, 'effectStacks': {'hit': 2}}
+    await repository.begin_request(first, 'a')
+    await repository.commit_reply(first, reply, calc_state=original)
+    history = await repository.history('s')
+    second = ConversationCommand('s', 'r2', '改为三层', 'b')
+    await repository.begin_request(second, 'b')
+    connection = sqlite3.connect(database)
+    with connection:
+        connection.execute("CREATE TRIGGER reject_state BEFORE INSERT ON conversation_calc_states BEGIN SELECT RAISE(ABORT, 'state failure'); END")
+    connection.close()
+    failure = pytest.raises(ConversationStorageError)
+    with failure:
+        await repository.commit_reply(second, reply, calc_state={'cardId': 42, 'effectStacks': {'hit': 3}})
+    reopened = SqliteConversationRepository(database)
+    after = await reopened.history('s')
+    profile = await reopened.get_profile('s')
+    record = await reopened.get_request(second)
+    state = await reopened.get_calc_state('s')
+    assert after == history and profile == 'a'
+    assert record and record.status == RequestStatus.RUNNING
+    assert state == original
+
+
+class PanelModel(ControlledModel):
+    def __init__(self, arguments: str) -> None:
+        ControlledModel.__init__(self)
+        self.arguments = arguments
+
+    async def stream(self, request: ModelRequest) -> AsyncGenerator[ModelEvent, None]:
+        requests = self.requests
+        requests.append(request)
+        if request.messages[-1].role == MessageRole.USER:
+            call = ToolCall('panel', 'calc_card_panel', self.arguments)
+            ready = ToolCallReady(call)
+            yield ready
+            end = ModelCompleted('tool_calls')
+        else:
+            text = ContentDelta('已计算')
+            yield text
+            end = ModelCompleted('stop')
+        yield end
+
+
+async def test_panel_patch_restores_server_state_across_restart_and_plain_chat(tmp_path: Path) -> None:
+    database = tmp_path / 'restore.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    original = {'cardId': 42, 'stateKey': 'eza', 'saBoostNodes': 15, 'effectStacks': {'hit': 2}, 'ki': 24}
+    updated = {**original, 'ki': 18}
+    response = {'panelResult': {'attackResult': {'finalValue': 100}}, 'translatedPanelRequest': {'leaderAtkPct': 220}, 'combatSnapshot': {}}
+    post.side_effect = [{**response, 'semanticRequest': original}, {**response, 'semanticRequest': updated}]
+    first_model = PanelModel('{"card_id":42}')
+    service = build_service(repository, first_model, client)
+    first = ConversationCommand('s', 'r1', '首算')
+    await service.chat(first)
+    stored = await repository.get_calc_state('s')
+    assert stored == original
+    plain = ControlledModel()
+    chat_service = build_service(repository, plain)
+    chat = ConversationCommand('s', 'r2', '谢谢')
+    await chat_service.chat(chat)
+    reopened = SqliteConversationRepository(database)
+    model = PanelModel('{"patch_previous":true,"ki":18}')
+    restarted = build_service(reopened, model, client)
+    patch = ConversationCommand('s', 'r3', '改成18气')
+    await restarted.chat(patch)
+    post.assert_awaited_with('/agent/calc/evaluate', updated)
+    summaries = [message.content for message in model.requests[0].messages if message.role == MessageRole.SYSTEM and 'patch_previous=True' in message.content]
+    summary, = summaries
+    assert 'effectStacks' in summary and 'hit' in summary and 'saBoostNodes' in summary and '42' in summary
+    await restarted.chat(first)
+    latest = await reopened.get_calc_state('s')
+    other = await reopened.get_calc_state('other')
+    assert latest == updated and other is None
+    assert post.await_count == 2
+    await restarted.delete('s')
+    deleted = await reopened.get_calc_state('s')
+    assert deleted is None
+
+
+async def test_panel_switch_restores_card_without_previous_boss(tmp_path: Path) -> None:
+    database = tmp_path / 'switch.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    card_a = {'cardId': 42, 'effectStacks': {'hit': 2}, 'ki': 24}
+    card_b = {'cardId': 99, 'effectStacks': {'avoid': 3}, 'ki': 12}
+    updated = {**card_a, 'ki': 18}
+    response = {'panelResult': {'attackResult': {'finalValue': 100}}, 'translatedPanelRequest': {}, 'combatSnapshot': {}}
+    first = {**card_a, 'damageCheck': {'bossMapId': 7}}
+    post.side_effect = [{**response, 'semanticRequest': state} for state in (first, card_b, updated)]
+    arguments = ['{"card_id":42,"boss_map_id":7}', '{"card_id":99,"patch_previous":true}', '{"card_id":42,"patch_previous":true,"ki":18}']
+    turns = enumerate(arguments, start=1)
+    for index, raw in turns:
+        model = PanelModel(raw)
+        service = build_service(repository, model, client)
+        command = ConversationCommand('s', f'r{index}', '计算')
+        await service.chat(command)
+    assert post.await_args_list[1].args[1] == {'cardId': 99}
+    post.assert_awaited_with('/agent/calc/evaluate', updated)
+    memory = await repository.get_working_memory('s')
+    assert memory.turn_index == 3 and memory.active_card_id == 42
+    assert memory.active_boss is None
+    assert memory.card_calc_states[42].semantic_request == updated
+    assert memory.card_calc_states[99].semantic_request == card_b

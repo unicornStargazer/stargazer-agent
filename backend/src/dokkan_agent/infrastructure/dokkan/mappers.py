@@ -2,35 +2,11 @@
 
 from typing import Any
 
+# 卡片候选只保留身份、形态和消歧信息。
 CARD_LIST_FIELDS = (
-    "cardId",
-    "cardIcon",
-    "cardName",
-    "aliases",
-    "title",
-    "propType",
-    "rarity",
-    "cost",
-    "ezaFlag",
-    "superEzaFlag",
-    "dokkanFesFlag",
-    "carnivalFlag",
+    'cardId', 'cardIcon', 'cardName', 'title', 'aliases', 'propType', 'rarity', 'cost',
+    'highestStateKey', 'ezaFlag', 'superEzaFlag', 'baseForm', 'baseCardId', 'formKindDesc', 'matchScore',
 )
-CARD_DETAIL_FIELDS = (
-    "cardId",
-    "cardIcon",
-    "cardName",
-    "aliases",
-    "title",
-    "propType",
-    "rarity",
-    "cost",
-    "ezaFlag",
-    "superEzaFlag",
-    "baseCardId",
-    "nextCardId",
-)
-FORM_FIELDS = ("cardId", "cardName", "title", "propType")
 CATEGORY_FIELDS = ("categoryId", "categoryName", "categoryNameEn")
 CHALLENGE_LIST_FIELDS = ("eventId", "eventName", "stageCount", "mapCount", "latestStageTime")
 MAP_BRIEF_FIELDS = ("mapId", "difficultyName", "dataStatus")
@@ -38,17 +14,19 @@ ENEMY_FIELDS = ("id", "name", "element", "hp", "atk", "def", "dr", "max_attacks"
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
-    is_dict = isinstance(value, dict)
-    if is_dict:
-        return value
+    """忽略非对象的响应片段。"""
+    match value:
+        case dict():
+            return value
     return {}
 
 
 def _get_list(source: dict[str, Any], key: str) -> list[Any]:
+    """只读取数组类型的子项。"""
     value = source.get(key)
-    is_list = isinstance(value, list)
-    if is_list:
-        return value
+    match value:
+        case list():
+            return value
     return []
 
 
@@ -90,102 +68,17 @@ def _get_trimmed(source: dict[str, Any], key: str, max_len: int) -> str | None:
 
 
 def summarize_card_list(model: Any) -> dict[str, Any]:
+    """保留服务端解析提示、命中信息及候选次序。"""
     data = _as_dict(model)
-    raw_items = _get_list(data, "data")
-    items: list[dict[str, Any]] = []
-    for raw in raw_items:
+    summary = _pick(data, ('parsedHints', 'exactMatch', 'total'))
+    rows = _get_list(data, 'items')
+    items = []
+    for raw in rows:
         row = _as_dict(raw)
         item = _pick(row, CARD_LIST_FIELDS)
-        raw_categories = _get_list(row, "categoryList")
-        item["categories"] = raw_categories[:8]
-        raw_links = _get_list(row, "linkList")
-        item["links"] = raw_links
         items.append(item)
-    fallback_total = len(items)
-    total = data.get("total", fallback_total)
-    result = {"total": total, "items": items}
-    return result
-
-
-def _summarize_state(raw_state: Any) -> dict[str, Any]:
-    state = _as_dict(raw_state)
-    specials: list[dict[str, Any]] = []
-    raw_specials = _get_list(state, "specialSkills")
-    for raw_sa in raw_specials:
-        sa = _as_dict(raw_sa)
-        sa_name = sa.get("name")
-        sa_ki = sa.get("ki")
-        raw_effect = _first_value(sa, ("effect", "description"))
-        sa_effect = _trim_text(raw_effect, 240)
-        sa_item = {"name": sa_name, "ki": sa_ki, "effect": sa_effect}
-        specials.append(sa_item)
-    actives: list[dict[str, Any]] = []
-    raw_actives = _get_list(state, "activeSkills")
-    for raw_act in raw_actives:
-        act = _as_dict(raw_act)
-        act_name = act.get("name")
-        act_cond = _get_trimmed(act, "condition", 180)
-        raw_act_eff = _first_value(act, ("effect", "description"))
-        act_eff = _trim_text(raw_act_eff, 240)
-        act_item = {"name": act_name, "condition": act_cond, "effect": act_eff}
-        actives.append(act_item)
-    leader_skill = _get_trimmed(state, "leaderSkill", 320)
-    passive_skill = _get_trimmed(state, "passiveSkill", 5000)
-    domains = _get_list(state, "passiveDomains")
-    state_key = state.get("stateKey")
-    lv_max = state.get("lvMax")
-    sa_lv_max = state.get("saLvMax")
-    hp_val = state.get("hpValue")
-    atk_val = state.get("atkValue")
-    def_val = state.get("defValue")
-    summary = {
-        "stateKey": state_key,
-        "lvMax": lv_max,
-        "saLvMax": sa_lv_max,
-        "hp": hp_val,
-        "atk": atk_val,
-        "def": def_val,
-        "leaderSkill": leader_skill,
-        "passiveSkill": passive_skill,
-        "passiveDomains": domains,
-        "specialSkills": specials,
-        "activeSkills": actives,
-    }
+    summary['items'] = items
     return summary
-
-
-def summarize_card_detail(model: Any) -> dict[str, Any]:
-    card = _as_dict(model)
-    result = _pick(card, CARD_DETAIL_FIELDS)
-    states: list[dict[str, Any]] = []
-    raw_states = _get_list(card, "states")
-    for raw_state in raw_states:
-        summarized = _summarize_state(raw_state)
-        states.append(summarized)
-    forms: list[dict[str, Any]] = []
-    raw_forms = _get_list(card, "forms")
-    for raw_form in raw_forms:
-        form = _as_dict(raw_form)
-        form_item = _pick(form, FORM_FIELDS)
-        forms.append(form_item)
-    links: list[dict[str, Any]] = []
-    raw_link_details = _get_list(card, "linkDetails")
-    for raw_link in raw_link_details:
-        link = _as_dict(raw_link)
-        link_name = _first_value(link, ("linkName", "name"))
-        raw_lv1 = _first_value(link, ("level1Description", "lv1Description", "description"))
-        raw_lv10 = _first_value(link, ("level10Description", "lv10Description"))
-        lv1_text = _trim_text(raw_lv1, 120)
-        lv10_text = _trim_text(raw_lv10, 120)
-        link_item = {"name": link_name, "lv1": lv1_text, "lv10": lv10_text}
-        links.append(link_item)
-    categories = _get_list(card, "categories")
-    fallback_links = _get_list(card, "links")
-    result["categories"] = categories
-    result["links"] = links if links else fallback_links
-    result["forms"] = forms
-    result["states"] = states
-    return result
 
 
 def summarize_category_list(model: Any) -> dict[str, Any]:
@@ -259,6 +152,8 @@ def _summarize_enemy(raw_enemy: Any) -> dict[str, Any]:
         attacks.append(atk_item)
     skills: list[str] = []
     raw_skills = _get_list(enemy, "skills")
+    round_skills = _get_list(enemy, "round_skill")
+    raw_skills.extend(round_skills)
     for raw_skill in raw_skills[:12]:
         is_dict = isinstance(raw_skill, dict)
         if is_dict:

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from dokkan_agent.domain.agent.models import TokenUsage
 from dokkan_agent.domain.conversation.models import AssistantReply
 from dokkan_agent.interfaces.http.errors import ErrorCode
-from dokkan_agent.interfaces.http.schemas import ChatRequest, MessageResponse, TokenUsageResponse
+from dokkan_agent.interfaces.http.schemas import ChatRequest, ChatResponse, MessageResponse, TokenUsageResponse
 from dokkan_agent.interfaces.http.sse import (
     ChunkEvent,
     DoneEvent,
@@ -106,3 +106,21 @@ def test_sse_wire_examples_match_dtos(project_root: Path) -> None:
     split_2 = decode_2.split('data: ')
     parsed_payload = json.loads(split_2[1])
     assert parsed_payload['code'] == 'MODEL_UNAVAILABLE'
+
+
+def test_non_stream_chat_response_carries_structured_panel_result() -> None:
+    response_payload = {
+        'message': {'role': 'assistant', 'content': '重点结论'},
+        'calculationResults': [
+            {
+                'calculationType': 'panel',
+                'data': {'attackResult': {'finalValue': 123456}},
+                'parameters': {'potentialPercent': 100},
+            }
+        ],
+    }
+    response = ChatResponse.model_validate(response_payload)
+    serialized = response.model_dump(by_alias=True, exclude_none=True)
+
+    assert serialized['calculationResults'][0]['calculationType'] == 'panel'
+    assert serialized['calculationResults'][0]['data']['attackResult']['finalValue'] == 123456

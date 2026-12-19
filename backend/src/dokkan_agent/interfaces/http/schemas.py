@@ -54,9 +54,12 @@ class ChatRequest(SessionQuery):
     request_id: Identifier
     message: str
     profile_id: Identifier | None = None
+    mode: Literal["chat", "team", "calc", "boss", "advice"] | None = None
 
     @model_validator(mode="after")
-    def reject_explicit_null_profile(self) -> Self:
+    def reject_explicit_null_options(self) -> Self:
+        if "mode" in self.model_fields_set and self.mode is None:
+            raise ValueError("mode 必须省略或提供合法模式，不能为 null")
         if "profile_id" in self.model_fields_set and self.profile_id is None:
             raise ValueError("profileId 必须省略或提供合法 ID，不能为 null")
         return self
@@ -85,7 +88,7 @@ class ChatRequest(SessionQuery):
 
     def to_command(self) -> ConversationCommand:
         """转换后领域层不需要知道 Pydantic 和 camelCase。"""
-        command = ConversationCommand(self.session_id, self.request_id, self.message, self.profile_id)
+        command = ConversationCommand(self.session_id, self.request_id, self.message, self.profile_id, mode=self.mode)
         return command
 
 
@@ -124,7 +127,7 @@ class MessageResponse(HttpModel):
 
 
 class CalculationResultResponse(HttpModel):
-    calculation_type: Literal["panel"]
+    calculation_type: Literal["panel", "damage"]
     data: dict[str, JsonValue]
     parameters: dict[str, JsonValue]
 

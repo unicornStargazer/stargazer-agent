@@ -21,6 +21,8 @@ from dokkan_agent.domain.conversation.models import (
     RequestStatus,
 )
 from dokkan_agent.domain.conversation.ports import HistoryMessage, RequestRecord
+from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.tool.models import JsonValue
 from dokkan_agent.infrastructure.memory.codec import (
     decode_reply,
     decode_usage,
@@ -151,7 +153,87 @@ class SqliteConversationRepository:
             parameters = (command.session_id, command.request_id, fingerprint, profile_id, timestamp, timestamp)
             await connection.execute(sql, parameters)
 
-    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply) -> None:
+    async def get_calc_state(self, session_id: str) -> dict[str, JsonValue] | None:
+        """读取最近一次计算语义请求，未保存时返回 None。"""
+        connection_context = self._connection()
+        async with connection_context as connection:
+            sql = "SELECT state_json FROM conversation_calc_states WHERE session_id=?"
+            cursor_context = connection.execute(sql, (session_id,))
+            async with cursor_context as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return None
+        try:
+            state: dict[str, JsonValue] = json.loads(row[0])
+            is_mapping = isinstance(state, dict)
+            if not is_mapping:
+                raise ValueError
+            return state
+        except (ValueError, TypeError, RecursionError):
+            raise ConversationStorageError("会话计算态无效。") from None
+
+    async def save_calc_state(self, session_id: str, state: dict[str, JsonValue]) -> None:
+        """独立替换已有会话的计算态。"""
+        connection_context = self._connection(write=True)
+        async with connection_context as connection:
+            await self._write_calc_state(connection, session_id, state)
+
+    async def _write_calc_state(self, connection: aiosqlite.Connection, session_id: str, state: dict[str, JsonValue]) -> None:
+        """复用调用方事务，序列化或写入失败时由外层统一回滚。"""
+        try:
+            payload = json.dumps(state, allow_nan=False, separators=(",", ":"))
+        except (ValueError, TypeError, RecursionError):
+            raise ConversationStorageError("会话计算态无效。") from None
+        timestamp = _now_ms()
+        sql = "INSERT OR REPLACE INTO conversation_calc_states(session_id, state_json, updated_at_ms) VALUES (?, ?, ?)"
+        await connection.execute(sql, (session_id, payload, timestamp))
+
+    async def get_working_memory(self, session_id: str) -> SessionWorkingMemory | None:
+        # 同一快照读取两个版本，旧数据在下一次成功提交时升级。
+        sql = """SELECT memory_json, state_json FROM conversation_sessions
+                 LEFT JOIN conversation_working_memory USING(session_id)
+                 LEFT JOIN conversation_calc_states USING(session_id) WHERE session_id=?"""
+        connection_context = self._connection()
+        async with connection_context as connection:
+            cursor_context = connection.execute(sql, (session_id,))
+            async with cursor_context as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return None
+        current, legacy = row
+        payload = current if current is not None else legacy
+        if payload is None:
+            return None
+        try:
+            data = json.loads(payload)
+            valid = isinstance(data, dict)
+            if not valid:
+                raise ValueError
+            if current is None:
+                memory = SessionWorkingMemory.from_legacy_calc_state(data)
+            else:
+                memory = SessionWorkingMemory.from_dict(data)
+            return memory
+        except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+            raise ConversationStorageError("会话工作记忆无效。") from None
+
+    async def save_working_memory(self, session_id: str, memory: SessionWorkingMemory) -> None:
+        connection_context = self._connection(write=True)
+        async with connection_context as connection:
+            await self._write_working_memory(connection, session_id, memory)
+
+    async def _write_working_memory(self, connection: aiosqlite.Connection, session_id: str, memory: SessionWorkingMemory) -> None:
+        try:
+            data = memory.to_dict()
+            payload = json.dumps(data, allow_nan=False, separators=(",", ":"))
+        except (ValueError, TypeError, RecursionError):
+            raise ConversationStorageError("会话工作记忆无效。") from None
+        timestamp = _now_ms()
+        sql = "INSERT OR REPLACE INTO conversation_working_memory(session_id, memory_json, updated_at_ms) VALUES (?, ?, ?)"
+        await connection.execute(sql, (session_id, payload, timestamp))
+
+    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: dict[str, JsonValue] | None = None, working_memory: SessionWorkingMemory | None = None) -> None:
+        """原子保存消息、Profile、可重放结果、计算态和工作记忆；None 保留原值。"""
         connection_context = self._connection(write=True)
         async with connection_context as connection:
             record = await self._read_request(connection, command)
@@ -188,6 +270,11 @@ class SqliteConversationRepository:
             response = encode_reply(reply)
             parameters = (response, timestamp, command.session_id, command.request_id)
             await connection.execute(sql, parameters)
+            # 计算态写入失败时一并撤销消息与请求成功标记。
+            if calc_state is not None:
+                await self._write_calc_state(connection, command.session_id, calc_state)
+            if working_memory is not None:
+                await self._write_working_memory(connection, command.session_id, working_memory)
 
     async def fail_request(self, command: ConversationCommand, status: RequestStatus, error_code: str) -> None:
         if status not in {RequestStatus.FAILED, RequestStatus.INTERRUPTED}:

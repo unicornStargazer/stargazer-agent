@@ -1,15 +1,18 @@
 """用明确标记的模型替身检查真实请求内容，不用替身表现推断领域准确率。"""
 import asyncio
+import json
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import asdict
 from pathlib import Path
 from typing import cast
+from unittest.mock import create_autospec
 
 import pytest
 
 from dokkan_agent.application.runtime.context_builder import ContextBuilder
 from dokkan_agent.application.runtime.models import (
+    CalculationResultReady,
     ExplicitSkillError,
     ModelProtocolError,
     RunFinished,
@@ -37,7 +40,9 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     ConversationTurn,
 )
-from dokkan_agent.domain.tool.models import ToolCall
+from dokkan_agent.domain.memory.models import BOSS_TTL_TURNS, SessionWorkingMemory
+from dokkan_agent.domain.tool.models import JsonValue, ToolCall
+from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
 from dokkan_agent.infrastructure.tool.echo_tool import create_echo_tool
 from dokkan_agent.infrastructure.tool.skill_tools import create_skill_tools
@@ -417,3 +422,172 @@ async def test_excessive_tool_batch_terminates_before_execution(skill_directory:
         run_limits = RunLimits(max_tool_executions=1)
         await generated_runner.run(input_value, run_limits)
     assert model.closed_calls == 1
+
+
+async def test_panel_tool_emits_frontend_calculation_result_event(skill_directory: Path) -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    panel = {
+        'attackResult': {'finalValue': 345678},
+        'defenseBreakdown': {'preAction': {'finalValue': 456789}},
+        'turnSummary': {'attacks': 2}, 'resolvedCard': {'cardId': 42},
+    }
+    snapshot = {'slot1Verdict': '危险', 'slot23Verdict': '可接', 'benchmarkVerdicts': [{'damage': 700000}], 'antiSuperCountermeasures': ['闪避']}
+    translated = {'cardId': 42, 'leaderAtkPct': 200.0, 'friendLeaderAtkPct': 220, 'startOfTurnDefPcts': [150]}
+    semantic = {'cardId': 42, 'stateKey': 'seza', 'leaderAtkPct': 200, 'saBoostNodes': 15}
+    damage = {'taken': 700000}
+    post = client.post
+    post.return_value = {'panelResult': panel, 'combatSnapshot': snapshot, 'damageResult': damage, 'translatedPanelRequest': translated, 'semanticRequest': semantic}
+    panel_call = ToolCall('panel-1', 'calc_card_panel', '{"patch_previous":true,"leader_atk_pct":200}')
+    call_event = ToolCallReady(panel_call)
+    first_complete = ModelCompleted('tool_calls')
+    final_content = ContentDelta('面板卡片已生成。')
+    second_complete = ModelCompleted('stop')
+    model = ScriptedModel([[call_event, first_complete], [final_content, second_complete]])
+    catalog = FilesystemSkillCatalog.discover(skill_directory)
+    runner = create_agent_runner(model, catalog, client)
+    base = run_input('只改队长')
+    previous: dict[str, JsonValue] = {'cardId': 42, 'stateKey': 'seza'}
+    request = RunInput(base.command, base.profile, last_calc_state=previous)
+    stream = runner.stream(request)
+    cards: list[CalculationResultReady] = []
+    finished: list[RunFinished] = []
+    async for event in stream:
+        match event:
+            case CalculationResultReady():
+                cards.append(event)
+            case RunFinished():
+                finished.append(event)
+    card, = cards
+    final, = finished
+    assert card.calculation_type == 'panel'
+    assert card.data == {**panel, 'combatSnapshot': snapshot, 'damageResult': damage, 'displayFocus': 'both'}
+    assert card.parameters == translated
+    assert final.result.updated_calc_state == semantic
+    assert previous == {'cardId': 42, 'stateKey': 'seza'}
+    messages = [message.content for message in model.requests[1].messages if message.role == MessageRole.TOOL]
+    tool_message, = messages
+    envelope = json.loads(tool_message)
+    assert envelope['result']['data']['combatSnapshot'] == snapshot
+
+
+async def test_damage_tool_emits_frontend_calculation_result_event(skill_directory: Path) -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    post.return_value = {'takenResult': {'damage': 50000}}
+    call = ToolCall('damage-1', 'calc_battle_damage', '{"player_defense_panel":100000,"enemy_attack_panel":150000}')
+    call_event = ToolCallReady(call)
+    first_complete = ModelCompleted('tool_calls')
+    content = ContentDelta('承伤为 50000。')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[call_event, first_complete], [content, stop]])
+    catalog = FilesystemSkillCatalog.discover(skill_directory)
+    runner = create_agent_runner(model, catalog, client)
+    request = run_input('计算承伤')
+    stream = runner.stream(request)
+    cards: list[CalculationResultReady] = []
+    async for event in stream:
+        match event:
+            case CalculationResultReady():
+                cards.append(event)
+    card, = cards
+    assert card.calculation_type == 'damage'
+    assert card.data['takenResult'] == {'damage': 50000}
+    assert card.data['displayFocus'] == 'taken'
+    assert post.await_args is not None and card.parameters == post.await_args.args[1]
+
+
+async def test_unchanged_calc_state_is_deep_copied_and_summary_is_limited() -> None:
+    text = ContentDelta('继续')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[text, stop]])
+    catalog = FilesystemSkillCatalog(())
+    runner = create_agent_runner(model, catalog)
+    base = run_input()
+    previous: dict[str, JsonValue] = {
+        'cardId': 42, 'stateKey': 'base', 'potentialPercent': 55, 'saBoostNodes': 6, 'linkPreset': 'FULL',
+        'activeLinkIds': [4], 'turnPhaseKey': 'early', 'enabledEffectIds': ['guard'], 'effectStacks': {'hit': 3},
+        'saStackCount': 2, 'extra': 'not-for-summary',
+    }
+    request = RunInput(base.command, base.profile, last_calc_state=previous)
+    result = await runner.run(request)
+    state = result.updated_calc_state
+    assert state is not None and state == previous and state is not previous
+    assert state['effectStacks'] is not previous['effectStacks']
+    summaries = [message.content for message in model.requests[0].messages if message.role == MessageRole.SYSTEM and 'patch_previous=True' in message.content]
+    summary, = summaries
+    for key in previous:
+        if key != 'extra':
+            assert key in summary
+    assert 'not-for-summary' not in summary
+
+
+async def test_clarification_memory_survives_interrupt_and_clears_on_answer() -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    arguments = '{"title":"选层数","question":"几层？","options":[{"label":"两层","reply_text":"两层"}]}'
+    call = ToolCall('ask', 'ask_user_clarification', arguments)
+    ready = ToolCallReady(call)
+    interrupted = ModelCompleted('tool_calls')
+    answer = ContentDelta('已确认')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[ready, interrupted], [answer, stop]])
+    catalog = FilesystemSkillCatalog(())
+    runner = create_agent_runner(model, catalog, client)
+    base = run_input('计算')
+    request = RunInput(base.command, base.profile, last_calc_state={'cardId': 42})
+    result = await runner.run(request)
+    memory = result.updated_working_memory
+    pending = memory.pending_clarification
+    assert pending.card_id == 42 and pending.created_turn == 1 and pending.question == '几层？'
+    command = ConversationCommand('same-session', 'request-2', '两层')
+    follow_up = RunInput(command, base.profile, working_memory=memory)
+    finished = await runner.run(follow_up)
+    updated = finished.updated_working_memory
+    assert updated.turn_index == 2 and updated.pending_clarification is None
+    assert memory.turn_index == 1 and memory.pending_clarification == pending
+
+
+PRELOAD_CASES = [
+    ('calc', 'dokkan-stat-calc'), ('team', 'dokkan-team-builder'),
+    ('boss', 'dokkan-boss-tactics'), ('advice', 'dokkan-pull-advice'),
+]
+
+
+@pytest.mark.parametrize(('mode', 'skill'), PRELOAD_CASES)
+async def test_first_request_preloads_once_and_limits_memory(mode: str, skill: str) -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    arguments = json.dumps({'name': skill})
+    call = ToolCall('repeat', 'activate_skill', arguments)
+    ready = ToolCallReady(call)
+    first = ModelCompleted('tool_calls')
+    answer = ContentDelta('完成')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[ready, first], [answer, stop]])
+    here = Path(__file__)
+    catalog = FilesystemSkillCatalog.discover(here.parents[2] / 'skills')
+    runner = create_agent_runner(model, catalog, client)
+    memory = SessionWorkingMemory(last_intent='boss_check')
+    memory.record_card_calc(42, {'cardId': 42, 'stateKey': 'cached-state'})
+    memory.record_active_boss({'bossMapId': 77777}, '旧目标')
+    if mode == 'boss':
+        memory.turn_index += BOSS_TTL_TURNS
+    prompt = '只看面板' if mode == 'calc' else '请帮忙'
+    command = ConversationCommand('session', 'request', prompt, mode=mode)
+    profile = RunProfile('test', 'test-model')
+    request = RunInput(command, profile, working_memory=memory)
+    limits = RunLimits(max_activated_skills=1)
+    result = await runner.run(request, limits)
+    assert result.activated_skills == (skill,)
+    initial = model.requests[0]
+    activations = [m.content for m in initial.messages if m.role == MessageRole.TOOL]
+    activation_body, = activations
+    assert skill in activation_body and 'instructions' in activation_body
+    contents = ''.join(m.content for m in initial.messages)
+    assert '旧目标' not in contents and '77777' not in contents
+    if mode == 'calc':
+        assert 'cached-state' in contents
+        for sent in model.requests:
+            names = {tool.name for tool in sent.tools}
+            assert 'calc_card_panel' in names
+            assert not names & {'search_challenges', 'get_boss_detail', 'calc_battle_damage'}
+    else:
+        assert 'cached-state' not in contents

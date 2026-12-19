@@ -16,10 +16,13 @@ class ConversationCommand:
     request_id: str
     message: str
     profile_id: str | None = None
+    mode: str | None = None
 
     def fingerprint(self) -> str:
         """相同文本但不同显式模型也视为冲突；算法 v1 必须跨重启保持稳定。"""
         payload = {"version": 1, "message": self.message, "profileId": self.profile_id}
+        if self.mode is not None:
+            payload["mode"] = self.mode
         canonical = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         encoded = canonical.encode("utf-8")
         digest = hashlib.sha256(encoded)

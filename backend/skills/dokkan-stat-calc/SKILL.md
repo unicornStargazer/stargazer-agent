@@ -2,41 +2,27 @@
 name: dokkan-stat-calc
 description: 七龙珠爆裂激战（Dokkan Battle）角色攻击/防御面板、动前动后防、回合多动反击与 Boss 伤害/承伤测算。凡涉及角色数值面板、抗伤能力、反击伤害或承伤估算时激活。
 ---
+# Dokkan 面板与承伤测算
 
-# Dokkan 面板与承伤测算规范
+## 定位卡片和条件
 
-## 核心原则
+1. 首算用 `search_cards(keyword=...)` 原样提交玩家称呼。后端解析黑话、属性、稀有度和变身形态；按 `parsedHints`、`exactMatch`、标题与形态核对，禁止自行拆词反复搜索。无法唯一定位时请用户确认候选 `cardId`，不要猜卡。
+2. 用 `get_card_detail(card_id=...)` 核对 `rarity`、`highestStateKey`、`forms`；指定觉醒时传 `state_key`。读取 `primarySuper`、`followUpSuper`、`turnPhases`、`passiveEffects`、`antiSuperCountermeasures`、`links`、`linkPresets`、`domains` 和 `normalCounters`。讨论链接时引用真实 Lv.10 效果。
+3. 按 `defaultEnabled` 处理默认条件。仅对 `needsClarification=true` 且用户尚未指定的条件调用 `ask_user_clarification`。每个选项的 `reply_text` 必须带出对应的 `effectId` 或 `turnPhaseKey` 原值。独立条件可多选，互斥项按 `clarificationGroup` 设置同一 `exclusive_group`，按 `stacking` 询问必要层数。
 
-1. **严禁心算乘区数值**：凡涉及具体卡片面板、动前/动后防御或 Boss 必杀承伤，必须调用 `calc_card_panel` 与 `calc_battle_damage` 获取确定性结果，不得自行心算或估算。
-2. **先查实再计算（严禁盲目反复搜卡）**：
-   - 先调用 `search_cards` 检索（最多尝试 2 次，例如去掉「10周年/满破」等口语修饰词再搜 1 次核心名）。
-   - **若 2 次内仍查不到或命中多张同名/不同属性候选卡**，立即调用 `ask_user_clarification` 中断并列出候选选项（每个选项的 `reply_text` 写明 `cardId`），让用户点选后再继续，**禁止反复重试或猜测**。
-   - 确认唯一 `cardId` 后，调用 `get_card_detail` 核对白值、觉醒状态（优先取最高状态 `seza` > `eza` > `base`）、被动乘区、Link、领域与反击倍率。
-3. **简单项默认直出，仅「强条件被动」精简询问**：
-   - **默认直接生效（禁止放进问答卡片打扰用户）**：最高可用觉醒状态（`seza` > `eza` > `base`）、满破 100%、双边最高 220% 队长（`leader_atk_pct=220, sub_leader_atk_pct=220, leader_def_pct=220, sub_leader_def_pct=220`，合计 +440%，除非用户明确指定其他倍率）、Lv.10 常规 5 链接，以及**所有简单被动**（基本效果、攻击时/发动必杀时、满气档位、无特殊限制的追击与常态减伤/格挡）。
-   - **仅对「强条件被动」调用 `ask_user_clarification` 让用户勾选或回填**：当卡片被动包含明显影响数值的外部条件——如**特定类别队友、特定敌人、吃珠数/受击叠层数、互斥回合窗口（前 3 回合 vs 第 4 回合起）、低血量门槛（HP≤50%）或领域开关**——且用户提问未说明时，**只把这 1–4 个关键条件**放进精简的 `ask_user_clarification` 卡片（`selection_mode="multiple"`，互斥回合标同一 `exclusive_group`，需要填数字如吃珠/叠层时引导用户在选项输入框直接回填）。若列出或讨论 Link 技能选项，必须带出 `get_card_detail` 返回的真实 `lv10` 数值加成（如 `ATK提升15%`、`ATK与DEF提升15%`），不得只写模糊描述。
-   - 若卡片本身没有上述强条件被动，或用户已经说明了条件，则直接调用计算工具出结果，不再弹窗。
-4. **区分动前与动后**：防御与承伤测算必须同时区分「动前（1 号位先手）」与「动后（行动后）」，仅行动前生效的 DEF 与减伤率在动后自动剔除（使用 `pre_action_only_def_pcts` 与 `pre_action_defense_panel` / `pre_action_damage_reduction_pcts`）。
-5. **由 `card_id` 自动补全必杀与气力（避免手填出错）**：
-   - 调用 `calc_card_panel` 时只要传入 `card_id`，`dokkan-web` 会自动按数据库解析当前觉醒状态的**白值、满气系数、18 气/12 气必杀基础倍率、1~2 回合临时加攻防，以及永久/多回合（>2 回合）每层叠攻防幅度**。
-   - 因此**无需也不应手填** `sa_base_multiplier_pct`、`sa_atk_temp_pct`、`sa_def_temp_pct`、`follow_up_sa_*` 或 `ki_multiplier_pct`（除非用户明确要求测算特定非满气档位如 18 气，或显式覆盖）。
-   - **只有必杀包含「永久叠加」或「持续超过 2 回合（如 3/4/6 回合）」的攻防加成且测算后续回合时**，才需要传入 `sa_stack_count`（含本次必杀在内的总层数）；1~2 回合临时加成完全由引擎自动结算。
-6. **反击、回合互斥被动与单次「暂时提升」被动**：
-   - **单次「暂时使 ATK +X%」被动**（如 `[!1] 若攻击时只有1名敌人，暂时使ATK500%`）：只作用于触发该被动的那**单次攻击**，同回合后续追击必杀/追击普攻与反击均**不享受**该加成，必须传入 `single_attack_only_atk_pcts`（严禁混入 `action_passive_atk_pct`）。
-   - 普攻反击的最终等效伤害需按 `显示 ATK × 反击倍率 × 次数` 传入 `counter_multiplier` 与 `counter_count`。
-   - 遇到「前 3 回合 vs 第 4 回合起」这类互斥回合被动时，明确向玩家说明所测算的是哪一回合窗口，切勿同时叠加互斥条目。
-   - 若角色被动包含「无法攻击」，只计算防御面板与承伤，不输出攻击面板。
+## 计算和追问
 
-## 标准调用流程
+- **Boss 条件澄清**：指定 Boss 时先用 `search_challenges` 与 `get_boss_detail` 读取真实阶段、必杀与机制。若有多阶段/多必杀、可叠层攻防强化或暴击扣防，且用户未指定，必须用 `ask_user_clarification` 让用户选择阶段与条件（0层/半层/满层、是否按暴击等）；可与卡片条件同批或分步确认，不替用户假设。
+- **卡片焦点匹配（`display_focus`）**：单次 `calc_card_panel` 传入 `display_focus` 及 Boss 条件（`boss_name`/`battle_number`/`phase_number`/`enemy_base_normal_atk`/`enemy_base_super_atk`/`enemy_super_atk_raise_pct`/`enemy_has_supered_this_turn`/`enemy_mechanism_boost_pcts`）。扛不扛得住/承伤/吃必杀传 `taken`，纯问防御/站位传 `defense`，纯问攻击/输出传 `attack`，问能打多少伤害传 `dealt`，问全面面板传 `both`。
 
-1. `search_cards(keyword=...)` → 获取候选 `cardId`。
-2. `get_card_detail(card_id=...)` → 拆解前置被动、后置被动、Link 加成、减伤率与全属性格挡。
-3. 若涉及特定 Boss，调用 `search_challenges` + `get_boss_detail` 获取 Boss 阶段属性、基础普攻/必杀与减伤。
-4. 调用 `calc_card_panel(...)` **仅 1 次**即可同时拿齐动前防、动前受击防、动后保底/极限防与一回合多动总面板；**严禁为拆分动前/动后、18气/24气或追击而多次重复调用 `calc_card_panel`**（单轮最多允许 2 次，超限会被熔断）。
-5. 如涉及 Boss 承伤，再调用 `calc_battle_damage(...)` **仅 1 次**（同时传入 `pre_action_defense_panel` 与 `player_defense_panel` 即可一次出动前+动后承伤），给出明确生存结论（稳接 / 需维斯 / 破防暴毙）。
-6. **严格控制正文篇幅（核心面板已置顶展示）**：面板/承伤计算工具返回后，前端会在最顶部主视觉区域渲染完整的结构化结果面板。因此最终文字回答**禁止复述卡片里已经展示的各项数字，严禁输出长篇表格或大段展开**，必须精简在 **3–5 句以内**：
-   - 第 1 句：交代本次默认预设（如觉醒状态、潜力、双队长倍率）；
-   - 第 2–3 句：直接给出核心实战结论（如 1 号位动前能不能稳接、动后生存或极限爆发亮点）；
-   - 最后 1 句：提示用户可直接点选或输入微调条件（如换 55% 零破、换 Boss 或看变身后）。
+- 首算用 `calc_card_panel` 传 `card_id` 和高层语义条件，严禁手填底层乘区、必杀倍率或链接加成。优先用户指定条件，否则按最高可用觉醒、满破和 `link_preset="COMMON_5"` 测算。满破 `potential_percent=100` 默认 `sa_boost_nodes=15`（+75%），55% 默认 6。全链接用 `FULL`，无链接用 `NONE`，精确组合只传 `active_link_ids`。
+- 用 `enabled_effect_ids`、`disabled_effect_ids` 和 `effect_stacks` 指定效果开关及层数，用 `turn_phase_key` 选择一个回合窗口。必杀叠层用 `sa_stack_count`，不与被动层数混用。一次计算读取动前、动后与回合结果，不拆分重复调用。
+- **按本轮意图决定是否沿用上轮缓存，禁止每轮无条件复用。** 同卡同场景局部微调（如切全链接、改 55% 潜能、改层数）时传 `patch_previous=True`，只填变化项。改为 55% 且采用默认节点时同时传 `potential_percent=55, sa_boost_nodes=6`。继续测算同一 Boss 时传 `display_focus="taken"` 或 `"dealt"`，或传入新的 Boss 参数。
+- 从「测 Boss 承伤」切到「纯算面板 / 只看攻防面板」时，**禁止带入上轮 Boss**。务必核对攻击侧与防御侧被动是否齐全，避免沿用上轮仅为扛伤勾选的残缺条件。优先用 `patch_previous=False` 从头起算。若只需保留卡片条件，可传 `display_focus="both"`、`"attack"` 或 `"defense"` 且不填 Boss 参数，系统自动丢弃上轮 Boss，也可显式传 `clear_boss=True`。换卡或无上轮状态时直接用 `patch_previous=False` 从头起算。工具失败不作为新基准。
+- 指定 Boss 时用 `search_challenges`（红区=究极的危险地带、蓝区=至高的壮阔战役；古拉=克维拉、沙鲁=赛鲁等）、`get_boss_detail` 核对阶段，传 `boss_map_id` 或敌方攻击面板、属性、攻击类型及暴击条件，读取 `damageResult`。独立伤害测算仍用 `calc_battle_damage`。
 
-如需核对详细的十步乘区、属性克制系数或敌方暴击扣防规则，按需调用 `read_skill_resource(name="dokkan-stat-calc", relative_path="references/multipliers.md")`。
+## 实战结论
+
+本次返回的 `combatSnapshot` 是实战判断的唯一事实源。分别核对动前/动后减伤、全属性格挡、总暴击率与反必杀对策；按 `slot1Verdict` 和 `slot23Verdict` 分别说明一号位与二三号位表现，逐项尊重 `benchmarkVerdicts` 的基准承伤。严禁心算减伤、把概率对策写成必定生效，或与基准承伤矛盾地宣称“稳接红区”。缺少快照或对应基准时明确说明无法判断。
+
+前端已置顶展示面板。正文用 3–5 句交代实际条件、关键站位结论和可选微调，不复述整张卡片或输出长表。`forms` 为空时禁止建议用户“看变身后形态”。说人话：正文严禁出现任何内部代码、效果编号或英文枚举（如 `COMMON_5`、`FULL`、`NONE`、`p-5`/`p-9`、`PASS`/`FAIL`、`SAFE_MIN`/`LETHAL`、`cardId` 等），一律翻译成玩家日常用语（如「常规 5 链接」「全链接」「无链接」「登场支援」「4名金色战士队友」「二三号位稳站」「一号位扛不住红区必杀」）。内部编号只放在工具入参和澄清选项的 `reply_text` 里。

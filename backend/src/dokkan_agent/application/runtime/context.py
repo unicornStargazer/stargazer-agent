@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass, field
 
+from dokkan_agent.application.runtime.intent_router import RoutingPlan
 from dokkan_agent.domain.agent.budget import RunBudget
 from dokkan_agent.domain.skill.models import ActivatedSkill, LoadedSkillResource
+from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.tool.models import JsonValue
 
 
 @dataclass(slots=True)
@@ -13,3 +16,7 @@ class RunContext:
     budget: RunBudget
     activated_skills: dict[str, ActivatedSkill] = field(default_factory=dict)
     loaded_resources: dict[tuple[str, str], LoadedSkillResource] = field(default_factory=dict)
+    calc_state: dict[str, JsonValue] | None = None
+    tool_success_counts: dict[str, int] = field(default_factory=dict)
+    working_memory: SessionWorkingMemory = field(default_factory=SessionWorkingMemory)
+    routing_plan: RoutingPlan | None = None

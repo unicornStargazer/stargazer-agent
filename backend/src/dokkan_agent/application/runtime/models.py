@@ -4,12 +4,13 @@ from dataclasses import dataclass
 from typing import Literal
 
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
-from dokkan_agent.domain.tool.models import JsonValue
 from dokkan_agent.domain.conversation.models import (
     AssistantReply,
     ConversationCommand,
     ConversationTurn,
 )
+from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.tool.models import JsonValue
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,8 @@ class RunInput:
     command: ConversationCommand
     profile: RunProfile
     history: tuple[ConversationTurn, ...] = ()
+    last_calc_state: dict[str, JsonValue] | None = None
+    working_memory: SessionWorkingMemory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,8 @@ class RunResult:
     model_calls: int
     tool_executions: int
     activated_skills: tuple[str, ...]
+    updated_calc_state: dict[str, JsonValue] | None = None
+    updated_working_memory: SessionWorkingMemory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +94,7 @@ class ClarificationRequested:
 class CalculationResultReady:
     """确定性面板计算结果，供前端以结构化卡片呈现。"""
 
-    calculation_type: Literal["panel"]
+    calculation_type: Literal["panel", "damage"]
     data: dict[str, JsonValue]
     parameters: dict[str, JsonValue]
 
