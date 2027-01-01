@@ -162,3 +162,43 @@ class StatusResponse(HttpModel):
     model: str
     conversation_storage: Literal["sqlite", "memory"]
     default_profile: ProfileResponse | None = None
+
+
+class TraceQuery(SessionQuery):
+    limit: Annotated[int, Field(ge=1, le=50)] = 10
+
+
+class TraceLookup(HttpModel):
+    request_id: Identifier
+
+
+class TraceStepResponse(HttpModel):
+    tool_name: str
+    ok: bool
+    duration_ms: int
+    error_code: str | None
+    detail: str | None
+    arg_keys: tuple[str, ...]
+    card_id: int | None
+
+
+class TraceResponse(HttpModel):
+    session_id: str
+    request_id: str
+    turn_index: int
+    status: str
+    routing_intent: str | None
+    routing_reason: str | None
+    active_topic_id: str | None
+    subject_card_id: int | None
+    model_calls: int
+    tool_executions: int
+    duration_ms: int
+    error_type: str | None
+    guard_warnings: tuple[str, ...]
+    steps: tuple[TraceStepResponse, ...]
+    created_at_ms: int
+
+
+class TracesResponse(HttpModel):
+    traces: list[TraceResponse]

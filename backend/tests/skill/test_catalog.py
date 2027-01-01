@@ -168,7 +168,8 @@ def _create_junction(link: Path, target: Path) -> None:
     link_text = str(link)
     target_text = str(target)
     command = ['cmd', '/c', 'mklink', '/J', link_text, target_text]
-    subprocess.run(command, check=True, capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    subprocess.run(command, check=True, capture_output=True, timeout=5, creationflags=flags)
 
 
 async def test_non_utf8_resource_returns_safe_error_without_partial_text(skill_directory: Path) -> None:

@@ -7,7 +7,11 @@ from typing import cast
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from dokkan_agent.application.runtime.models import ExplicitSkillError, ModelProtocolError
+from dokkan_agent.application.runtime.models import (
+    ClarificationConflict,
+    ExplicitSkillError,
+    ModelProtocolError,
+)
 from dokkan_agent.domain.agent.budget import BudgetExceeded
 from dokkan_agent.domain.agent.errors import ModelCapabilityError, ModelUnavailableError
 from dokkan_agent.domain.conversation.errors import (
@@ -32,6 +36,7 @@ class ApiError(Exception):
 
 
 ERROR_MAPPINGS = (
+    (ClarificationConflict, 422, ErrorCode.INVALID_REQUEST, '选项冲突，请检查单选和互斥条件后重新选择。'),
     (RequestConflictError, 409, ErrorCode.REQUEST_CONFLICT, "请求 ID 已用于其他输入。"),
     (SessionBusyError, 409, ErrorCode.SESSION_BUSY, "会话正在生成回复，暂时无法删除。"),
     (UnknownProfileError, 400, ErrorCode.UNKNOWN_PROFILE, "模型配置不存在，请重新选择。"),

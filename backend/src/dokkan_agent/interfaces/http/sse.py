@@ -43,6 +43,7 @@ class ClarificationOptionDto(HttpModel):
     description: str | None = None
     exclusive_group: str | None = None
     card_icon: str | None = None
+    state_patch: dict[str, JsonValue] | None = None
 
 
 class ClarificationEvent(HttpModel):

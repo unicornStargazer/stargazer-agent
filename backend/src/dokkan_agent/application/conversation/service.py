@@ -5,16 +5,18 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import anyio
 
 from dokkan_agent.application.conversation.history import complete_turns
 from dokkan_agent.application.conversation.profiles import ProfileCatalog
 from dokkan_agent.application.conversation.session_locks import SessionLease, SessionLocks
+from dokkan_agent.application.runtime.context import RunContext
 from dokkan_agent.application.runtime.models import (
     CalculationResultReady,
     ClarificationRequested,
+    RunEvent,
     RunFinished,
     RunInput,
     ToolExecutionFinished,
@@ -35,7 +37,12 @@ from dokkan_agent.domain.conversation.models import (
     ConversationTurn,
     RequestStatus,
 )
-from dokkan_agent.domain.conversation.ports import ConversationRepository, HistoryMessage
+from dokkan_agent.domain.conversation.ports import (
+    ConversationRepository,
+    HistoryMessage,
+    ReplyState,
+)
+from dokkan_agent.domain.memory.models import TurnTraceRecord, TurnTranscriptRecord
 
 LOGGER = logging.getLogger(__name__)
 type ConversationEvent = ContentDelta | ReasoningDelta | UsageReported | ToolExecutionStarted | ToolExecutionFinished | ClarificationRequested | CalculationResultReady | AssistantReply
@@ -47,6 +54,7 @@ class ChatResult:
 
     reply: AssistantReply
     calculation_results: tuple[CalculationResultReady, ...] = ()
+    clarification: ClarificationRequested | None = None
 
 
 class PreparedConversation:
@@ -61,6 +69,11 @@ class PreparedConversation:
         self._closed = False
         self._started = False
         self._started_at = time.monotonic()
+        self._context: RunContext | None = None
+
+    def _observe(self, context: RunContext) -> None:
+        # 失败时没有 RunFinished，保留本次尝试已采集的诊断字段。
+        self._context = context
 
     async def stream(self) -> AsyncGenerator[ConversationEvent, None]:
         """仅提交后产生 AssistantReply 终止结果；它不等于模型的 finish_reason。"""
@@ -82,11 +95,10 @@ class PreparedConversation:
                 yield content
                 yield self._replay
                 return
-            runner = service.runner
-            stream = runner.stream(request, service.limits)
+            stream = self._run_with_fallback(request)
             closing = aclosing(stream)
             async with closing as events:
-                async for event in events:
+                async for profile_id, event in events:
                     match event:
                         case RunFinished():
                             # 回复与变更后的语义请求一起提交，普通聊天不刷新计算态。
@@ -94,9 +106,13 @@ class PreparedConversation:
                             if state == request.last_calc_state:
                                 state = None
                             memory = event.result.updated_working_memory
+                            if memory and memory.active_thread:
+                                timestamp = time.time_ns()
+                                memory.active_thread.last_activity_ms = timestamp // 1_000_000
                             if memory == request.working_memory:
                                 memory = None
-                            await repository.commit_reply(request.command, event.result.reply, state, memory)
+                            update = ReplyState(state, memory, event.result.turn_transcript)
+                            await repository.commit_reply(request.command, event.result.reply, update, trace=event.result.turn_trace)
                             self._settled = True
                             now = time.monotonic()
                             duration_ms = int((now - self._started_at) * 1000)
@@ -104,7 +120,7 @@ class PreparedConversation:
                                 "会话提交成功 session=%s request=%s profile=%s model_calls=%d "
                                 "tool_executions=%d duration_ms=%d"
                             )
-                            LOGGER.info(message, request.command.session_id, request.command.request_id, request.profile.id, event.result.model_calls, event.result.tool_executions, duration_ms)
+                            LOGGER.info(message, request.command.session_id, request.command.request_id, profile_id, event.result.model_calls, event.result.tool_executions, duration_ms)
                             yield event.result.reply
                             return
                         case _:
@@ -129,6 +145,34 @@ class PreparedConversation:
         finally:
             await self.aclose()
 
+    async def _run_with_fallback(self, active_request: RunInput) -> AsyncGenerator[tuple[str, RunEvent], None]:
+        service = self._service
+        runner = service.runner
+        profiles = service.profiles
+        command = active_request.command
+        emitted_output = False
+        for attempt in (0, 1):
+            profile = active_request.profile
+            try:
+                stream = runner.stream(active_request, service.limits, self._observe)
+                closing = aclosing(stream)
+                async with closing as events:
+                    async for event in events:
+                        # 正文或卡片已交付后，不能再拼接另一份回复。
+                        visible = isinstance(event, (ContentDelta, ClarificationRequested, CalculationResultReady))
+                        if visible:
+                            emitted_output = True
+                        yield profile.id, event
+                return
+            except ModelUnavailableError as error:
+                fallback_id = profile.fallback_profile_id
+                if emitted_output or attempt or not fallback_id:
+                    raise
+                fallback = profiles.select(fallback_id)
+                message = "主模型不可用，自动切换备用模型 session=%s request=%s from=%s to=%s detail=%s"
+                LOGGER.warning(message, command.session_id, command.request_id, profile.id, fallback.id, error)
+                active_request = replace(active_request, profile=fallback)
+
     async def _mark_failure(self, status: RequestStatus, code: str) -> None:
         if self._settled:
             return
@@ -136,7 +180,17 @@ class PreparedConversation:
         repository = service.repository
         request = self._request
         try:
-            await repository.fail_request(request.command, status, code)
+            command = request.command
+            await repository.fail_request(command, status, code)
+            context = self._context
+            if context:
+                trace = context.trace(command.session_id, command.request_id, status.value, code)
+            else:
+                memory = request.working_memory
+                index = memory.turn_index + 1 if memory else 1
+                timestamp = time.time_ns()
+                trace = TurnTraceRecord(command.session_id, command.request_id, index, status.value, error_type=code, created_at_ms=timestamp // 1_000_000)
+            await repository.save_turn_trace(trace)
         except ConversationStorageError:
             # 故障不覆盖原始异常；遗留 running 将在下次启动收敛。
             LOGGER.error("请求状态写回失败 session=%s request=%s", request.command.session_id, request.command.request_id)
@@ -215,12 +269,47 @@ class ConversationService:
             history: tuple[ConversationTurn, ...] = ()
             last_calc_state = None
             working_memory = None
+            transcripts: tuple[TurnTranscriptRecord, ...] = ()
             if replay is None:
-                messages = await repository.history(command.session_id)
-                history = complete_turns(messages)
                 last_calc_state = await repository.get_calc_state(command.session_id)
                 working_memory = await repository.get_working_memory(command.session_id)
-            request = RunInput(command, profile, history, last_calc_state, working_memory)
+                session_id = command.session_id
+                qq_session = session_id.startswith('qq_')
+                archived = False
+                if qq_session and working_memory:
+                    timestamp = time.time_ns()
+                    archived = working_memory.archive_if_idle(timestamp // 1_000_000)
+                    if archived:
+                        # 先持久化归档，即使本轮模型失败也不恢复旧话题。
+                        await repository.save_working_memory(session_id, working_memory)
+                        last_calc_state = None
+                        LOGGER.info('QQ 闲置话题已归档 session=%s', session_id)
+                if working_memory and working_memory.active_thread:
+                    topic_id = working_memory.active_thread.thread_id
+                    transcripts = await repository.list_transcripts(session_id, topic_id)
+                elif working_memory and working_memory.archived_threads and not archived:
+                    # QQ 归档后尚未选新卡，只回放最后一个话题之后的消息。
+                    last_calc_state = None
+                    recent = await repository.list_transcripts(session_id)
+                    start = 0
+                    indexed = enumerate(recent, 1)
+                    for index, item in indexed:
+                        if item.topic_id is not None:
+                            start = index
+                    transcripts = recent[start:]
+                    archived = True
+                if transcripts:
+                    # 规范记录只回放本话题，历史查询接口仍保留完整会话。
+                    turns_for_topic = []
+                    for record in transcripts:
+                        assistant = AssistantReply(record.assistant_text)
+                        turn = ConversationTurn(record.user_text, assistant)
+                        turns_for_topic.append(turn)
+                    history = tuple(turns_for_topic)
+                elif not archived:
+                    messages = await repository.history(session_id)
+                    history = complete_turns(messages)
+            request = RunInput(command, profile, history, last_calc_state, working_memory, transcripts=transcripts)
             if replay is None:
                 await repository.begin_request(command, profile.id)
                 turns = len(history)
@@ -253,15 +342,18 @@ class ConversationService:
         stream = prepared.stream()
         closing = aclosing(stream)
         calculation_results: list[CalculationResultReady] = []
+        clarification: ClarificationRequested | None = None
         async with closing as events:
             async for event in events:
                 match event:
+                    case ClarificationRequested():
+                        clarification = event
                     case CalculationResultReady():
                         calculation = event
                         calculation_results.append(calculation)
                     case AssistantReply():
                         attached_calculations = tuple(calculation_results)
-                        result = ChatResult(event, attached_calculations)
+                        result = ChatResult(event, attached_calculations, clarification)
                         return result
         raise RuntimeError("会话未完成")
 
@@ -269,6 +361,16 @@ class ConversationService:
         repository = self.repository
         history = await repository.history(session_id)
         return history
+
+    async def traces(self, session_id: str, limit: int = 10) -> tuple[TurnTraceRecord, ...]:
+        repository = self.repository
+        records = await repository.list_turn_traces(session_id, limit)
+        return records
+
+    async def trace(self, request_id: str) -> TurnTraceRecord | None:
+        repository = self.repository
+        record = await repository.get_turn_trace(request_id)
+        return record
 
     async def delete(self, session_id: str) -> None:
         locks = self.locks

@@ -6,6 +6,7 @@ from dokkan_agent.interfaces.http.schemas import HttpModel
 
 
 class ErrorCode(StrEnum):
+    TRACE_NOT_FOUND = "TRACE_NOT_FOUND"
     INVALID_REQUEST = "INVALID_REQUEST"
     REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE"
     UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"

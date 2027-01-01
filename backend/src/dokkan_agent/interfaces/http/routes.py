@@ -5,6 +5,7 @@ from contextlib import aclosing
 from typing import cast
 
 from fastapi import APIRouter, Request
+from pydantic import ValidationError
 
 from dokkan_agent.application.conversation.service import PreparedConversation
 from dokkan_agent.application.runtime.models import (
@@ -15,16 +16,21 @@ from dokkan_agent.application.runtime.models import (
 )
 from dokkan_agent.domain.agent.models import ContentDelta, ReasoningDelta, UsageReported
 from dokkan_agent.domain.conversation.models import AssistantReply
-from dokkan_agent.interfaces.http.error_mapper import map_error
+from dokkan_agent.interfaces.http.error_mapper import ApiError, map_error
+from dokkan_agent.interfaces.http.errors import ErrorCode
 from dokkan_agent.interfaces.http.schemas import (
-    ChatResponse,
     CalculationResultResponse,
+    ChatResponse,
     DeleteHistoryResponse,
     HistoryResponse,
     MessageResponse,
     ProfilesResponse,
     StatusResponse,
     TokenUsageResponse,
+    TraceLookup,
+    TraceQuery,
+    TraceResponse,
+    TracesResponse,
 )
 from dokkan_agent.interfaces.http.services import get_services
 from dokkan_agent.interfaces.http.sse import (
@@ -170,7 +176,7 @@ async def _stream_events(prepared: PreparedConversation) -> AsyncGenerator[bytes
                     clarify = cast(ClarificationRequested, event)
                     option_dtos: list[ClarificationOptionDto] = []
                     for opt in clarify.options:
-                        dto = ClarificationOptionDto(label=opt.label, reply_text=opt.reply_text, description=opt.description, exclusive_group=opt.exclusive_group, card_icon=opt.card_icon)
+                        dto = ClarificationOptionDto(label=opt.label, reply_text=opt.reply_text, description=opt.description, exclusive_group=opt.exclusive_group, card_icon=opt.card_icon, state_patch=opt.state_patch)
                         option_dtos.append(dto)
                     clarify_event = ClarificationEvent(title=clarify.title, question=clarify.question, options=option_dtos, allow_custom_input=clarify.allow_custom_input, selection_mode=clarify.selection_mode)
                     encoded = encode_event(clarify_event)
@@ -193,3 +199,50 @@ async def _stream_events(prepared: PreparedConversation) -> AsyncGenerator[bytes
         error_event = ErrorEvent(code=mapped.code, message=mapped.message)
         encoded = encode_event(error_event)
         yield encoded
+
+
+@router.get('/debug/traces')
+@router.get('/debug/traces/', include_in_schema=False)
+async def traces(request: Request) -> TracesResponse:
+    params = request.query_params
+    sessions = params.getlist('sessionId')
+    if not sessions or sessions == ['']:
+        raise ApiError(404, ErrorCode.TRACE_NOT_FOUND, '未找到轮次诊断记录。')
+    session = read_session_query(request)
+    limits = params.getlist('limit')
+    try:
+        count = len(limits)
+        if count > 1:
+            raise ValueError
+        raw_limit = limits[0] if limits else '10'
+        digits = raw_limit.isdecimal()
+        if not digits:
+            raise ValueError
+        limit = int(raw_limit)
+        query = TraceQuery(session_id=session.session_id, limit=limit)
+    except ValueError:
+        raise ApiError(400, ErrorCode.INVALID_REQUEST, 'limit 必须为 1 至 50 的整数。') from None
+    services = get_services(request)
+    conversations = services.conversations
+    records = await conversations.traces(query.session_id, query.limit)
+    items = []
+    for record in records:
+        item = TraceResponse.model_validate(record, from_attributes=True)
+        items.append(item)
+    response = TracesResponse(traces=items)
+    return response
+
+
+@router.get('/debug/traces/{request_id}')
+async def trace(request: Request, request_id: str) -> TraceResponse:
+    try:
+        query = TraceLookup(request_id=request_id)
+    except ValidationError:
+        raise ApiError(400, ErrorCode.INVALID_REQUEST, 'requestId 无效。') from None
+    services = get_services(request)
+    conversations = services.conversations
+    record = await conversations.trace(query.request_id)
+    if record is None:
+        raise ApiError(404, ErrorCode.TRACE_NOT_FOUND, '未找到轮次诊断记录。')
+    response = TraceResponse.model_validate(record, from_attributes=True)
+    return response

@@ -17,7 +17,6 @@ from dokkan_agent.infrastructure.provider.sdk_transport import SharedClientTrans
 from dokkan_agent.infrastructure.provider.sse_reader import read_sse_data
 from dokkan_agent.infrastructure.provider.stream_decoder import CompletionDecoder
 
-
 LOGGER = logging.getLogger(__name__)
 MS_PER_SECOND = 1000
 

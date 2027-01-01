@@ -1,49 +1,74 @@
 """dokkan-web 确定性数值计算工具：面板/多动计算与伤害/承伤结算。"""
 
-from copy import deepcopy
+import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
-from pydantic.alias_generators import to_camel
+from pydantic import BaseModel, Field, field_validator
 
 from dokkan_agent.application.runtime.context import RunContext
+from dokkan_agent.application.runtime.scenario_compiler import ScenarioCompiler
 from dokkan_agent.application.tool.function_tool import ExecutableTool, FunctionTool, ToolParameters
-from dokkan_agent.domain.tool.models import JsonValue
 from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient, DokkanWebError
+from dokkan_agent.infrastructure.tool.dokkan_tools import CardParameters
 
 # 面板求值与语义请求翻译由同一接口完成。
 EVALUATE_PATH = '/agent/calc/evaluate'
 
 
-# 新计算和沿用默认节点的微调共用潜能档位。
-DEFAULT_SA_NODES = {0: 0, 55: 6, 100: 15}
-
-# 面板求值契约中的特殊别名和嵌套字段。
-LEADER_KEYS = {'sub_leader_atk_pct': 'friendLeaderAtkPct', 'sub_leader_def_pct': 'friendLeaderDefPct'}
-MANUAL_FIELDS = {
-    'postSupportAtkPct', 'postSupportDefPct', 'saSupportAtkPct', 'saSupportDefPct',
-    'activeSupportAtkPct', 'activeSupportDefPct', 'domainSupportAtkPct', 'domainSupportDefPct',
-    'supportAtkPct', 'supportDefPct', 'itemAtkPct', 'itemDefPct', 'itemDrPct', 'enemyDefDownPct', 'enemyCritDefIgnorePct',
-}
-DAMAGE_FIELDS = {'bossMapId', 'battleNumber', 'phaseNumber', 'enemyAttackPanel', 'enemyBaseNormalAtk', 'enemyBaseSuperAtk', 'enemySuperAtkRaisePct', 'enemyHasSuperedThisTurn', 'enemyMechanismBoostPcts', 'enemyPropType', 'enemyAttackType', 'enemyCritical', 'mode'}
-BOSS_FOCUSES = {'taken', 'dealt'}
-# 未指定伤害方向时按承伤求值。
-DEFAULT_DAMAGE_MODE = 'TAKEN'
+STRESS_PATH = '/agent/calc/stress-evaluate'
+STRESS_TOOL = 'stress_test_card'
+MAX_STRESS_CALLS_PER_TURN = 2
 
 # 注册名与每轮独立成功计数共用同一键。
 PANEL_TOOL = 'calc_card_panel'
 DAMAGE_TOOL = 'calc_battle_damage'
 MAX_PANEL_CALLS_PER_TURN = 2
 MAX_DAMAGE_CALLS_PER_TURN = 2
+PROP_DESCRIPTION = '必须包含阵营与五色，直接传中文：超速/超技/超知/超力/超体/极速/极技/极知/极力/极体'
 
 
-class CalcPanelParameters(ToolParameters):
+class TargetParameters(CardParameters):
+    card_id: Annotated[int | None, Field(ge=1)] = None
+    boss_map_id: int | None = None
+    enemy_attack_panel: float | None = None
+    enemy_prop_type: str | None = Field(default=None, description=PROP_DESCRIPTION)
+    enemy_attack_type: Literal['NORMAL', 'SUPER'] | None = None
+    enemy_critical: bool | None = None
+    display_focus: Literal['taken', 'defense', 'attack', 'dealt', 'both'] | None = Field(default=None, description='卡片展示焦点：问抗伤/吃必杀传 taken，问防御/站位传 defense，问输出传 attack，问打Boss伤害传 dealt，全面看面板传 both')
+    boss_name: str | None = None
+    battle_number: int | None = None
+    phase_number: int | None = None
+
+    @field_validator('enemy_prop_type', mode='before')
+    @classmethod
+    def normalize_prop_type(cls, value: Any) -> Any:
+        """在字符串长度校验前统一属性写法。"""
+        normalized = ScenarioCompiler.normalize_prop_type(value)
+        return normalized
+
+    @field_validator('boss_map_id', mode='before')
+    @classmethod
+    def parse_boss_id(cls, value: Any) -> object:
+        parsed = CardParameters.parse_id(value)
+        return parsed
+
+    @field_validator('enemy_attack_panel', mode='before')
+    @classmethod
+    def parse_attack_panel(cls, value: Any) -> object:
+        text = isinstance(value, str)
+        if text:
+            decimal = re.fullmatch(r'[0-9]+(?:[.][0-9]+)?', value)
+            if decimal:
+                value = float(value)
+        return value
+
+
+class CalcPanelParameters(TargetParameters):
     """仅声明用户选择的条件，未指定的默认值由求值服务解析。"""
 
     patch_previous: bool = False
     primary_super_skill_id: Annotated[int | None, Field(ge=1, description='选用协同/联动/条件必杀作为首动主必杀时传入其 skillId（来自 get_card_detail.extraSupers）')] = None
     clear_boss: bool = Field(default=False, description='仅沿用上轮卡片条件、清除上轮 Boss 承伤/伤害条件时传 true')
-    card_id: Annotated[int | None, Field(ge=1)] = None
     state_key: Literal['base', 'eza', 'seza'] | None = None
     potential_percent: Annotated[int | None, Field(ge=0, le=100)] = None
     sa_boost_nodes: Annotated[int | None, Field(ge=0, le=15, description='满破默认 15，55% 默认 6，0% 默认 0')] = None
@@ -85,20 +110,23 @@ class CalcPanelParameters(ToolParameters):
     enemy_def_down_pct: float | None = Field(default=None, description='敌方必杀施加的降防%（在必杀防御乘区扣除）')
     enemy_crit_def_ignore_pct: float | None = Field(default=None, description='敌方暴击直接扣除我方最终防御的百分比（0~100）')
     mode: Literal['DEALT', 'TAKEN', 'BOTH'] | None = None
-    boss_map_id: int | None = None
-    enemy_attack_panel: float | None = None
-    enemy_prop_type: str | None = None
-    enemy_attack_type: Literal['NORMAL', 'SUPER'] | None = None
-    enemy_critical: bool | None = None
-    display_focus: Literal['taken', 'defense', 'attack', 'dealt', 'both'] | None = Field(default=None, description='卡片展示焦点：问抗伤/吃必杀传 taken，问防御/站位传 defense，问输出传 attack，问打Boss伤害传 dealt，全面看面板传 both')
-    boss_name: str | None = None
-    battle_number: int | None = None
-    phase_number: int | None = None
     enemy_base_normal_atk: float | None = None
     enemy_base_super_atk: float | None = None
     enemy_super_atk_raise_pct: float | None = None
     enemy_has_supered_this_turn: bool | None = None
     enemy_mechanism_boost_pcts: list[float] | None = None
+
+    @field_validator('primary_super_skill_id', mode='before')
+    @classmethod
+    def parse_panel_id(cls, value: Any) -> object:
+        parsed = CardParameters.parse_id(value)
+        return parsed
+
+
+class StressTestParameters(CalcPanelParameters):
+    focus_mode: Literal['SURVIVAL', 'KILL_CHECK'] = 'SURVIVAL'
+    stack_count_hint: Annotated[int | None, Field(ge=1, le=20)] = None
+    patch_previous: bool = True
 
 
 class CalcDamageParameters(ToolParameters):
@@ -106,8 +134,8 @@ class CalcDamageParameters(ToolParameters):
 
     mode: Literal["DEALT", "TAKEN", "BOTH"] = "TAKEN"
     card_id: Annotated[int | None, Field(ge=1)] = None
-    player_prop_type: Annotated[str | None, Field(min_length=1, max_length=16)] = None
-    enemy_prop_type: Annotated[str | None, Field(min_length=1, max_length=16)] = None
+    player_prop_type: Annotated[str | None, Field(min_length=1, max_length=16, description=PROP_DESCRIPTION)] = None
+    enemy_prop_type: Annotated[str | None, Field(min_length=1, max_length=16, description=PROP_DESCRIPTION)] = None
     player_attack_panel: float | None = None
     enemy_damage_reduction_pct: float = 0.0
     enemy_defense: float = 0.0
@@ -132,146 +160,51 @@ class CalcDamageParameters(ToolParameters):
     enemy_has_supered_this_turn: bool | None = None
     enemy_crit_def_ignore_pct: float | None = None
 
+    @field_validator('player_prop_type', 'enemy_prop_type', mode='before')
+    @classmethod
+    def normalize_prop_type(cls, value: Any) -> Any:
+        """在字符串长度校验前统一属性写法。"""
+        normalized = ScenarioCompiler.normalize_prop_type(value)
+        return normalized
+
 
 class DokkanCalcOutput(BaseModel):
     ok: bool
     data: dict[str, Any] | None = None
     parameters: dict[str, Any] | None = None
+    service_error: bool = False
     error_code: str | None = None
     error_message: str | None = None
 
 
-def _merge_effects(payload: dict[str, Any], changes: dict[str, Any]) -> None:
-    """按效果 ID 合并开关；本次切换时撤销旧的相反选择。"""
-    enabled = 'enabledEffectIds'
-    disabled = 'disabledEffectIds'
-    if enabled in changes or disabled in changes:
-        switches: dict[str, bool] = {}
-        for source in (payload, changes):
-            for key in (enabled, disabled):
-                ids = source.get(key)
-                if not ids:
-                    continue
-                for effect_id in ids:
-                    switches[effect_id] = key == enabled
-        entries = switches.items()
-        for key in (enabled, disabled):
-            if key in payload or key in changes:
-                changes[key] = [effect_id for effect_id, active in entries if active == (key == enabled)]
-    if 'effectStacks' in changes:
-        previous = payload.get('effectStacks')
-        if previous is None:
-            previous = {}
-        changes['effectStacks'] = {**previous, **changes['effectStacks']}
-
-
-def _should_inherit_previous(parameters: CalcPanelParameters, previous: dict[str, JsonValue] | None) -> bool:
-    """换卡时同时重置卡片和 Boss 条件。"""
-    if not parameters.patch_previous or not previous:
-        return False
-    previous_id = previous.get('cardId')
-    return parameters.card_id is None or previous_id is None or parameters.card_id == previous_id
-
-
-def _has_boss_input(parameters: CalcPanelParameters, changes: dict[str, Any]) -> bool:
-    """按键判断，保留显式关闭暴击等操作。"""
-    if parameters.boss_name:
-        return True
-    no_damage_fields = DAMAGE_FIELDS.isdisjoint(changes)
-    return not no_damage_fields
-
-
-def _is_switching_boss(previous: Any, updates: dict[str, Any]) -> bool:
-    """仅在新旧关卡均已指定时判断切换。"""
-    has_previous = isinstance(previous, dict)
-    if not has_previous:
-        return False
-    old_map = previous.get('bossMapId')
-    new_map = updates.get('bossMapId')
-    return old_map is not None and new_map is not None and old_map != new_map
-
-
-def _merge_panel_group(payload: dict[str, Any], changes: dict[str, Any], group: str, keys: set[str]) -> None:
-    """仅在本次提供组内字段时合并底稿，避免生成空对象。"""
-    updates = {}
-    for key in keys:
-        if key in changes:
-            updates[key] = changes.pop(key)
-    if not updates:
-        return
-    previous = payload.get(group)
-    if group == 'damageCheck':
-        switching = _is_switching_boss(previous, updates)
-        if switching:
-            previous = None
-    merged = {**(previous or {}), **updates}
-    if group == 'damageCheck':
-        merged.setdefault('mode', DEFAULT_DAMAGE_MODE)
-    payload[group] = merged
-
-
-def _apply_sa_default(payload: dict[str, Any], changes: dict[str, Any]) -> None:
-    """潜能档位变化时仅联动默认节点，保留自定义值。"""
-    if 'potentialPercent' not in changes or 'saBoostNodes' in changes:
-        return
-    old_percent = payload.get('potentialPercent')
-    old_nodes = payload.get('saBoostNodes')
-    old_default = None
-    if old_percent is not None:
-        old_default = DEFAULT_SA_NODES.get(old_percent)
-    if old_percent == changes['potentialPercent'] or (old_nodes is not None and old_nodes != old_default):
-        return
-    nodes = DEFAULT_SA_NODES.get(changes['potentialPercent'])
-    if nodes is not None:
-        changes['saBoostNodes'] = nodes
-
-
-def _build_panel_payload(parameters: CalcPanelParameters, previous: dict[str, JsonValue] | None = None) -> dict[str, Any]:
-    """从语义底稿生成独立请求，保留显式零值、空列表和 False。"""
-    excluded = {'patch_previous', 'display_focus', 'boss_name', 'clear_boss'}
-    fields = parameters.model_dump(exclude_none=True, exclude=excluded)
-    changes = {}
-    entries = fields.items()
-    for name, value in entries:
-        key = LEADER_KEYS.get(name)
-        if key is None:
-            key = to_camel(name)
-        changes[key] = value
-    payload: dict[str, Any] = {}
-    inherited = _should_inherit_previous(parameters, previous)
-    if inherited and previous is not None:
-        payload = deepcopy(previous)
-        has_boss_input = _has_boss_input(parameters, changes)
-        keep_boss = not parameters.clear_boss and (has_boss_input or parameters.display_focus in BOSS_FOCUSES)
-        if not keep_boss:
-            payload.pop('damageCheck', None)
-        _merge_effects(payload, changes)
-    # 在覆盖旧潜能前判断节点来源，并把分组字段移出顶层。
-    _apply_sa_default(payload, changes)
-    _merge_panel_group(payload, changes, 'manualAdjustments', MANUAL_FIELDS)
-    _merge_panel_group(payload, changes, 'damageCheck', DAMAGE_FIELDS)
-    payload.update(changes)
-    # 精确选择优先，避免旧预设和精确列表同时参与求值。
-    if parameters.active_link_ids is not None:
-        payload.pop('linkPreset', None)
-    elif parameters.link_preset is not None:
-        payload.pop('activeLinkIds', None)
+def _build_panel_payload(parameters: CalcPanelParameters, context: RunContext) -> dict[str, Any]:
+    memory = context.working_memory
+    previous = context.calc_state
+    if memory.card_calc_states:
+        previous = memory.card_calc_state(parameters.card_id)
+    plan = context.routing_plan
+    allow_boss = plan is None or plan.memory_slice.include_active_boss
+    stress = isinstance(parameters, StressTestParameters)
+    if allow_boss and memory.active_boss is not None and (stress or previous is not None):
+        previous = {**(previous or {}), 'damageCheck': memory.active_boss.damage_check}
+    controls = {'patch_previous', 'display_focus', 'boss_name', 'clear_boss', 'focus_mode', 'stack_count_hint'}
+    options = parameters.model_dump(include=controls)
+    changes = parameters.model_dump(exclude_none=True, exclude=controls)
+    if stress:
+        focus = options.get('focus_mode')
+        changes['mode'] = 'DEALT' if focus == 'KILL_CHECK' else 'TAKEN'
+    payload = ScenarioCompiler.compile_panel_payload(changes, options, previous)
     return payload
 
 
-def context_display_focus(parameters: CalcPanelParameters, data: dict[str, Any]) -> str:
-    if parameters.display_focus:
-        return parameters.display_focus
-    damage = data.get('damageResult')
-    mode = None
-    damage_is_dict = isinstance(damage, dict)
-    if damage_is_dict:
-        mode = damage.get('mode')
-    if mode == 'TAKEN':
-        return 'taken'
-    if mode == 'DEALT':
-        return 'dealt'
-    return 'both'
+def _apply_persistent_effects(payload: dict[str, Any], context: RunContext) -> list[str]:
+    cache = context.card_detail_cache
+    state = payload.get('stateKey')
+    profile = cache.get((payload['cardId'], state))
+    ids = ScenarioCompiler.derive_persistent_pre_action(profile, payload)
+    if ids:
+        payload['preActionEffectIds'] = ids
+    return ids
 
 
 def build_boss_context(boss_name: str | None, damage_check: Any, damage_result: Any) -> dict[str, Any]:
@@ -309,7 +242,7 @@ def _panel_summary(panel: dict[str, Any], focus: str) -> str:
     return summary
 
 
-def _panel_output(model: Any, context: RunContext, parameters: CalcPanelParameters) -> DokkanCalcOutput:
+def _panel_output(model: Any, context: RunContext, parameters: TargetParameters) -> DokkanCalcOutput:
     """保持前端面板结构，仅在求值响应完整时更新语义底稿。"""
     match model:
         case {
@@ -322,11 +255,17 @@ def _panel_output(model: Any, context: RunContext, parameters: CalcPanelParamete
             damage = model.get('damageResult')
             if damage is not None:
                 data['damageResult'] = damage
-            display_focus = context_display_focus(parameters, data)
-            data['displayFocus'] = display_focus
             damage_check = state.get('damageCheck')
             memory = context.working_memory
             has_damage = isinstance(damage_check, dict)
+            # 结算未回显方向时，按语义底稿区分输出和承伤。
+            match damage:
+                case {'mode': 'TAKEN' | 'DEALT' | 'BOTH'}:
+                    direction = damage
+                case _:
+                    direction = damage_check
+            display_focus = ScenarioCompiler.infer_display_focus(parameters.display_focus, direction, has_damage)
+            data['displayFocus'] = display_focus
             boss_name = parameters.boss_name
             target = memory.active_boss
             if has_damage and damage_check and boss_name is None and target is not None:
@@ -418,36 +357,51 @@ def _build_damage_payload(parameters: CalcDamageParameters) -> dict[str, Any]:
 
 
 def create_dokkan_calc_tools(client: DokkanWebClient) -> tuple[ExecutableTool, ...]:
-    """创建面板计算与伤害/承伤计算两个确定性工具，并内置单轮调用次数熔断防止死循环。"""
+    """面板、独立伤害与批量压测分别按轮限制成功次数。"""
 
-    async def calc_card_panel(parameters: CalcPanelParameters, context: RunContext) -> DokkanCalcOutput:
-        """基于当前会话条件求值，不把底层面板请求当作下轮输入。"""
+    async def evaluate(parameters: CalcPanelParameters, context: RunContext) -> DokkanCalcOutput:
+        stress = isinstance(parameters, StressTestParameters)
+        name = STRESS_TOOL if stress else PANEL_TOOL
+        limit = MAX_STRESS_CALLS_PER_TURN if stress else MAX_PANEL_CALLS_PER_TURN
         counts = context.tool_success_counts
-        used_count = counts.get(PANEL_TOOL, 0)
-        if used_count >= MAX_PANEL_CALLS_PER_TURN:
-            blocked = DokkanCalcOutput(ok=False, error_code="CALC_LIMIT_REACHED", error_message="本轮已完成面板计算（单次结果已包含动前/动后防与回合多动），请直接基于已有结果向用户作答，不要继续重复调用。")
+        used_count = counts.get(name, 0)
+        if used_count >= limit:
+            blocked = DokkanCalcOutput(ok=False, error_code='CALC_LIMIT_REACHED', error_message='本轮已完成计算，请直接基于已有结果向用户作答，不要继续重复调用。')
             return blocked
-        memory = context.working_memory
-        previous = context.calc_state
-        if memory.card_calc_states:
-            previous = memory.card_calc_state(parameters.card_id)
-            plan = context.routing_plan
-            allow_boss = plan is None or plan.memory_slice.include_active_boss
-            if allow_boss and previous is not None and memory.active_boss is not None:
-                previous['damageCheck'] = memory.active_boss.damage_check
-        payload = _build_panel_payload(parameters, previous)
+        payload = _build_panel_payload(parameters, context)
         if 'cardId' not in payload:
             missing = DokkanCalcOutput(ok=False, error_code='MISSING_CARD_ID', error_message='首次计算或没有可沿用的卡片时必须提供 card_id。')
             return missing
+        inferred = _apply_persistent_effects(payload, context)
+        path = EVALUATE_PATH
+        match parameters:
+            case StressTestParameters():
+                path = STRESS_PATH
+                payload = {'baseRequest': payload, 'focusMode': parameters.focus_mode, 'stackCountHint': parameters.stack_count_hint}
         try:
-            model = await client.post(EVALUATE_PATH, payload)
+            model = await client.post(path, payload)
         except DokkanWebError as error:
-            failed = DokkanCalcOutput(ok=False, error_code=error.code, error_message=error.message)
+            service_error = error.code != 'DOKKAN_BUSINESS_ERROR'
+            failed = DokkanCalcOutput(ok=False, service_error=service_error, error_code=error.code, error_message=error.message)
             return failed
+        extras: dict[str, Any] = {}
+        if stress:
+            # 先校验批量结果，避免残缺响应改写底稿。
+            match model:
+                case {'baseline': baseline, 'tiers': list() as tiers, 'countermeasures': (list() | None) as counters, 'supportsDefStacking': bool() as stacking, 'stressSummary': str() as summary}:
+                    extras = {'stressTiers': tiers, 'countermeasures': counters or [], 'supportsDefStacking': stacking, 'stressSummary': summary}
+                    model = baseline
+                case _:
+                    failed = DokkanCalcOutput(ok=False, error_code='INVALID_RESPONSE', error_message='压测响应不完整，已保留上次计算条件。')
+                    return failed
         output = _panel_output(model, context, parameters)
-        if not output.ok:
-            return output
-        counts[PANEL_TOOL] = used_count + 1
+        if output.ok and output.data is not None:
+            if inferred:
+                effects = '、'.join(inferred)
+                extras['preActionNote'] = f'中后期默认以下永久被动已在动前触发：{effects}'
+            data = output.data
+            data.update(extras)
+            counts[name] = used_count + 1
         return output
 
     async def calc_battle_damage(parameters: CalcDamageParameters, context: RunContext) -> DokkanCalcOutput:
@@ -461,7 +415,9 @@ def create_dokkan_calc_tools(client: DokkanWebClient) -> tuple[ExecutableTool, .
         try:
             model = await client.post("/calc/damage", payload)
         except DokkanWebError as error:
-            failed = DokkanCalcOutput(ok=False, error_code=error.code, error_message=error.message)
+            # 业务校验失败不代表服务异常。
+            service_error = error.code != "DOKKAN_BUSINESS_ERROR"
+            failed = DokkanCalcOutput(ok=False, service_error=service_error, error_code=error.code, error_message=error.message)
             return failed
         counts[DAMAGE_TOOL] = used_count + 1
         is_dict = isinstance(model, dict)
@@ -487,6 +443,8 @@ def create_dokkan_calc_tools(client: DokkanWebClient) -> tuple[ExecutableTool, .
         "调用 dokkan-web 伤害引擎，单次调用即可同时计算我方造成伤害、动前承受伤害（pre_action_defense_panel）与动后承受伤害（player_defense_panel）。"
         "按提问方向设置 display_focus：扛必杀/承伤传 taken，防御传 defense，输出传 attack，伤害传 dealt。每轮通常只需调用 1 次。"
     )
-    tool_panel = FunctionTool(name=PANEL_TOOL, description=panel_desc, parameters=CalcPanelParameters, output=DokkanCalcOutput, handler=calc_card_panel)
+    tool_panel = FunctionTool(name=PANEL_TOOL, description=panel_desc, parameters=CalcPanelParameters, output=DokkanCalcOutput, handler=evaluate)
     tool_damage = FunctionTool(name=DAMAGE_TOOL, description=damage_desc, parameters=CalcDamageParameters, output=DokkanCalcOutput, handler=calc_battle_damage)
-    return tool_panel, tool_damage
+    stress_desc = '一次批量压测能否吃住攻击（SURVIVAL）或一回合击杀 Boss（KILL_CHECK）。沿用同卡底稿，直接依据各档结果和对策作答。'
+    tool_stress = FunctionTool(name=STRESS_TOOL, description=stress_desc, parameters=StressTestParameters, output=DokkanCalcOutput, handler=evaluate)
+    return tool_panel, tool_damage, tool_stress

@@ -1,8 +1,9 @@
 """由 dokkan-web 负责卡片消歧和战斗档案，其他查询保留原摘要。"""
 
+import math
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from dokkan_agent.application.runtime.context import RunContext
 from dokkan_agent.application.tool.function_tool import ExecutableTool, FunctionTool, ToolParameters
@@ -30,7 +31,39 @@ class SearchCardsParameters(ToolParameters):
     page_size: Annotated[int, Field(ge=1, le=10)] = 8
 
 
-class GetCardDetailParameters(ToolParameters):
+class CardParameters(ToolParameters):
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_keys(cls, value: Any) -> object:
+        # 仅兼容澄清文本中的别名，重复字段仍拒绝。
+        mapping = isinstance(value, dict)
+        if not mapping:
+            return value
+        data = value.copy()
+        for alias, key in (('cardId', 'card_id'), ('stateKey', 'state_key')):
+            if alias in data and key not in data:
+                data[key] = data.pop(alias)
+        return data
+
+    @field_validator('card_id', mode='before', check_fields=False)
+    @classmethod
+    def parse_id(cls, value: Any) -> object:
+        """兼容十进制文本与正整数浮点数，其他值交给严格校验。"""
+        match value:
+            case str():
+                text = value.strip()
+                digits = text.isdecimal()
+                if digits:
+                    value = int(text)
+            case float():
+                finite = math.isfinite(value)
+                integral = value.is_integer()
+                if finite and integral and value > 0:
+                    value = int(value)
+        return value
+
+
+class GetCardDetailParameters(CardParameters):
     card_id: Annotated[int, Field(ge=1)]
     state_key: Literal['base', 'eza', 'seza'] | None = None
 
@@ -46,6 +79,12 @@ class SearchChallengesParameters(ToolParameters):
 
 
 class GetBossDetailParameters(ToolParameters):
+    @field_validator('event_id', 'map_id', mode='before')
+    @classmethod
+    def parse_id(cls, value: Any) -> object:
+        parsed = CardParameters.parse_id(value)
+        return parsed
+
     event_id: Annotated[int | None, Field(ge=1)] = None
     map_id: Annotated[int | None, Field(ge=1)] = None
 
@@ -53,12 +92,15 @@ class GetBossDetailParameters(ToolParameters):
 class DokkanQueryOutput(BaseModel):
     ok: bool
     data: dict[str, Any] | None = None
+    service_error: bool = False
     error_code: str | None = None
     error_message: str | None = None
 
 
 def _error_output(error: DokkanWebError) -> DokkanQueryOutput:
-    output = DokkanQueryOutput(ok=False, error_code=error.code, error_message=error.message)
+    # 业务校验失败不代表服务异常。
+    service_error = error.code != "DOKKAN_BUSINESS_ERROR"
+    output = DokkanQueryOutput(ok=False, service_error=service_error, error_code=error.code, error_message=error.message)
     return output
 
 

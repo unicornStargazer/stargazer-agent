@@ -6,7 +6,7 @@ from dokkan_agent.bootstrap.logging_config import configure_logging
 from dokkan_agent.domain.agent.budget import BudgetExceeded, RunBudget, RunLimits
 
 
-def test_configure_logging_is_idempotent(monkeypatch) -> None:
+def test_configure_logging_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     logger = logging.getLogger('dokkan_agent')
     monkeypatch.setattr(logger, 'handlers', [])
     monkeypatch.setattr(logger, 'propagate', True)

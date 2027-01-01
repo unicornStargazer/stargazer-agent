@@ -1,9 +1,18 @@
 """从已成功的工具结果中提取简短实体信息。"""
 
+import re
+from dataclasses import asdict
 from typing import Any
 
 from dokkan_agent.application.runtime.models import ClarificationRequested
-from dokkan_agent.domain.memory.models import BossEntityBrief, CardEntityBrief, PendingClarification, SessionWorkingMemory
+from dokkan_agent.domain.memory.models import (
+    BossEntityBrief,
+    CardEntityBrief,
+    PendingClarification,
+    SessionWorkingMemory,
+    TopicThread,
+)
+from dokkan_agent.domain.tool.models import JsonValue
 
 MAX_SUMMARY_CHARS = 160  # 每类摘要的字符上限
 MAX_EFFECTS = 3  # 每类只保留前几项效果
@@ -14,9 +23,11 @@ _LEGACY_EFFECT_LABELS = {'hit': '受击（hit）'}
 
 
 def _effect_summary(effects: object) -> str:
-    valid = isinstance(effects, list)
-    if not valid:
-        return ''
+    match effects:
+        case list():
+            pass
+        case _:
+            return ''
     names = []
     for effect in effects[:MAX_EFFECTS]:
         structured = isinstance(effect, dict)
@@ -43,7 +54,7 @@ def _record_card(data: dict[str, Any], memory: SessionWorkingMemory) -> None:
     card_id = data.get('cardId')
     id_type = type(card_id)
     match data:
-        case {'name': str() as name} if id_type is int and name:
+        case {'cardId': int() as card_id, 'name': str() as name} if id_type is int and name:
             card = CardEntityBrief(card_id, name, last_turn=memory.turn_index)
         case _:
             return
@@ -63,13 +74,16 @@ def _record_card(data: dict[str, Any], memory: SessionWorkingMemory) -> None:
     if parts:
         card.key_summary = '；'.join(parts)
     memory.record_card_entity(card)
+    memory.bind_subject_card(card_id, name)
 
 
 def _rows(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
     rows = data.get(key)
-    valid = isinstance(rows, list)
-    if not valid:
-        return []
+    match rows:
+        case list():
+            pass
+        case _:
+            return []
     objects = []
     for row in rows:
         match row:
@@ -81,7 +95,7 @@ def _rows(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
 def _record_boss(data: dict[str, Any], memory: SessionWorkingMemory) -> None:
     map_id = data.get('mapId')
     id_type = type(map_id)
-    if id_type is not int:
+    if map_id is None or id_type is not int:
         return
     event_id = data.get('eventId')
     name = data.get('bossName')
@@ -142,6 +156,127 @@ def record_pending_clarification(clarification: ClarificationRequested, memory: 
         damage = memory.active_boss.damage_check
         map_id = damage.get('bossMapId')
         id_type = type(map_id)
-        if id_type is int:
-            pending.boss_map_id = map_id
+        match map_id:
+            case int() if id_type is int:
+                pending.boss_map_id = map_id
+    options = []
+    for option in clarification.options:
+        item = asdict(option)
+        if option.state_patch is None:
+            patch: dict[str, JsonValue] = {}
+            ids = re.findall(r'(?i)(?<![a-z0-9_])(card_?id|(?:boss_?)?map_?id)\s*[=:：]\s*(\d{1,12})(?![a-z0-9_])', option.reply_text)
+            for key, value in ids:
+                name = key.lower()
+                field = 'card_id' if 'card' in name else 'boss_map_id'
+                patch[field] = int(value)
+            item['state_patch'] = patch
+        options.append(item)
+    pending.options = tuple(options)
+    pending.title = clarification.title
+    pending.selection_mode = clarification.selection_mode
     memory.pending_clarification = pending
+
+
+def _choice_numbers(text: str, pending: PendingClarification) -> list[int]:
+    numeric = re.fullmatch(r'[0-9]{1,9}(?:[\s,，、]+[0-9]{1,9})*', text)
+    size = len(pending.options)
+    numbers: dict[int, None] = {}
+    if numeric:
+        parts = re.split(r'[\s,，、]+', text)
+        for part in parts:
+            number = int(part)
+            if not 1 <= number <= size:
+                return []
+            numbers[number] = None
+    else:
+        indexed = enumerate(pending.options, 1)
+        mapping: dict[str, int] = {}
+        for number, item in indexed:
+            match item:
+                case {'reply_text': str() as reply}:
+                    key = reply.strip()
+                    mapping[key] = number
+        parts = text.split('；')
+        if text in mapping:
+            parts = [text]
+        for part in parts:
+            key = part.strip()
+            if key not in mapping:
+                return []
+            numbers[mapping[key]] = None
+    selected = list(numbers)
+    return selected
+
+
+def _apply_patch(patch: dict[str, JsonValue], memory: SessionWorkingMemory) -> None:
+    match patch:
+        case {'card_id': int() as card_id} if card_id > 0 and card_id is not True:
+            memory.bind_subject_card(card_id)
+    thread = memory.active_thread
+    if thread is None:
+        thread = TopicThread(f't_{memory.turn_index}', subject_card_id=memory.active_card_id)
+        memory.active_thread = thread
+    confirmed = thread.confirmed_patch
+    target = memory.active_boss
+    if target and 'boss_map_id' in patch:
+        previous = target.damage_check
+        old_map = previous.get('bossMapId')
+        if old_map is not None and old_map != patch['boss_map_id']:
+            # 新关卡不能继承旧关卡的属性与阶段。
+            target = None
+            for key in ('enemy_prop_type', 'battle_number', 'phase_number'):
+                confirmed.pop(key, None)
+    confirmed.update(patch)
+    damage: dict[str, JsonValue] = {}
+    if target:
+        damage = dict(target.damage_check)
+    fields = {'boss_map_id': 'bossMapId', 'enemy_prop_type': 'enemyPropType', 'battle_number': 'battleNumber', 'phase_number': 'phaseNumber'}
+    entries = fields.items()
+    changed = False
+    for key, name in entries:
+        if key in patch:
+            damage[name] = patch[key]
+            changed = True
+    if changed:
+        memory.record_active_boss(damage, target.boss_name if target else None)
+
+
+def apply_clarification_reply(text: str, memory: SessionWorkingMemory) -> tuple[str, str | None]:
+    """先校验整组选项，冲突时保留原问题且不写入部分状态。"""
+    pending = memory.pending_clarification
+    if pending is None:
+        return text, None
+    stripped = text.strip()
+    numbers = _choice_numbers(stripped, pending)
+    count = len(numbers)
+    if pending.selection_mode == 'single' and count > 1:
+        return text, '当前为单选，请只回复 1 个编号。'
+    seen: dict[str, int] = {}
+    replies = []
+    patch: dict[str, JsonValue] = {}
+    for number in numbers:
+        item = pending.options[number - 1]
+        match item:
+            case {'exclusive_group': str() as group} if group:
+                if group in seen:
+                    first = seen[group]
+                    return text, f'编号 {first} 和 {number} 属于互斥条件，只能选其中 1 项，请重新回复编号。'
+                seen[group] = number
+        match item:
+            case {'reply_text': str() as reply}:
+                replies.append(reply)
+        match item:
+            case {'state_patch': dict() as changes}:
+                effects = patch.get('enabled_effect_ids')
+                patch.update(changes)
+                selected = changes.get('enabled_effect_ids')
+                match effects, selected:
+                    case list(), list():
+                        patch['enabled_effect_ids'] = effects + selected
+    if patch:
+        _apply_patch(patch, memory)
+    memory.pending_clarification = None
+    if not replies:
+        return text, None
+    resolved = '；'.join(replies)
+    return resolved, None

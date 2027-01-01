@@ -8,7 +8,12 @@ from pydantic import ValidationError
 from dokkan_agent.domain.agent.models import TokenUsage
 from dokkan_agent.domain.conversation.models import AssistantReply
 from dokkan_agent.interfaces.http.errors import ErrorCode
-from dokkan_agent.interfaces.http.schemas import ChatRequest, ChatResponse, MessageResponse, TokenUsageResponse
+from dokkan_agent.interfaces.http.schemas import (
+    ChatRequest,
+    ChatResponse,
+    MessageResponse,
+    TokenUsageResponse,
+)
 from dokkan_agent.interfaces.http.sse import (
     ChunkEvent,
     DoneEvent,

@@ -50,12 +50,15 @@ def test_invalid_port_is_rejected_without_leaking_key(tmp_path: Path, configurat
     assert 'test-secret-not-for-output' not in error_text_2
 
 
-@pytest.mark.parametrize('problem', ['duplicate', 'unknown_default', 'skill_binding', 'budget'])
+@pytest.mark.parametrize('problem', ['duplicate', 'unknown_default', 'missing_fallback', 'self_fallback', 'skill_binding', 'budget'])
 def test_cross_field_and_runtime_rules(tmp_path: Path, configuration: dict[str, Any], problem: str) -> None:
     if problem == 'duplicate':
         configuration['agents']['profiles'] *= 2
     elif problem == 'unknown_default':
         configuration['agents']['defaultProfileId'] = 'missing'
+    elif problem in ('missing_fallback', 'self_fallback'):
+        profile = configuration['agents']['profiles'][0]
+        profile['fallbackProfileId'] = profile['id'] if problem == 'self_fallback' else 'missing'
     elif problem == 'skill_binding':
         configuration['agents']['profiles'][0]['skillIds'] = ['business']
     else:

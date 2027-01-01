@@ -216,3 +216,14 @@ def test_invalid_json_diagnostics(caplog: pytest.LogCaptureFixture) -> None:
         decoder.accept('<html>secret-body</html>')
     assert 'reason=invalid_json len=24 lines=1 shape=html err=Expecting value' in caplog.text
     assert 'secret-body' not in caplog.text
+
+
+@pytest.mark.parametrize('placeholder', ['{}', ' {} ', '   '])
+async def test_empty_done_preserves_arguments(placeholder: str) -> None:
+    arguments = '{"card_id":1034901}'
+    delta = {'type': 'response.function_call_arguments.delta', 'item_id': 'i', 'delta': arguments}
+    done = {'type': 'response.function_call_arguments.done', 'item_id': 'i', 'name': 'get_card_detail', 'arguments': placeholder}
+    events = await collect([delta, done, {'type': 'response.completed'}])
+    call = ToolCall('i', 'get_card_detail', arguments)
+    ready = ToolCallReady(call)
+    assert events[0] == ready

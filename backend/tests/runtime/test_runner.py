@@ -18,8 +18,14 @@ from dokkan_agent.application.runtime.models import (
     RunFinished,
     RunInput,
     RunProfile,
+    ToolExecutionFinished,
 )
-from dokkan_agent.application.runtime.runner import AgentRunner
+from dokkan_agent.application.runtime.runner import (
+    AgentRunner,
+    _calculation_result_event,
+    _collect_card_icons,
+    _extract_clarification,
+)
 from dokkan_agent.application.skill.service import SkillService
 from dokkan_agent.application.tool.registry import ToolRegistry
 from dokkan_agent.bootstrap.runtime import create_agent_runner
@@ -41,8 +47,8 @@ from dokkan_agent.domain.conversation.models import (
     ConversationTurn,
 )
 from dokkan_agent.domain.memory.models import BOSS_TTL_TURNS, SessionWorkingMemory
-from dokkan_agent.domain.tool.models import JsonValue, ToolCall
-from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient
+from dokkan_agent.domain.tool.models import JsonValue, ToolCall, ToolResult
+from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient, DokkanWebError
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
 from dokkan_agent.infrastructure.tool.echo_tool import create_echo_tool
 from dokkan_agent.infrastructure.tool.skill_tools import create_skill_tools
@@ -536,12 +542,15 @@ async def test_clarification_memory_survives_interrupt_and_clears_on_answer() ->
     request = RunInput(base.command, base.profile, last_calc_state={'cardId': 42})
     result = await runner.run(request)
     memory = result.updated_working_memory
+    assert memory is not None
     pending = memory.pending_clarification
+    assert pending is not None
     assert pending.card_id == 42 and pending.created_turn == 1 and pending.question == '几层？'
     command = ConversationCommand('same-session', 'request-2', '两层')
     follow_up = RunInput(command, base.profile, working_memory=memory)
     finished = await runner.run(follow_up)
     updated = finished.updated_working_memory
+    assert updated is not None
     assert updated.turn_index == 2 and updated.pending_clarification is None
     assert memory.turn_index == 1 and memory.pending_clarification == pending
 
@@ -591,3 +600,162 @@ async def test_first_request_preloads_once_and_limits_memory(mode: str, skill: s
             assert not names & {'search_challenges', 'get_boss_detail', 'calc_battle_damage'}
     else:
         assert 'cached-state' not in contents
+
+
+async def test_service_error_event(skill_directory: Path) -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    failure = DokkanWebError('DB_SERVICE_ERROR', '数据库查询异常')
+    post.side_effect = failure
+    call = ToolCall('search-1', 'search_cards', '{"keyword":"悟空"}')
+    ready = ToolCallReady(call)
+    first = ModelCompleted('tool_calls')
+    reply = ContentDelta('数据库查询异常，请稍后重试。')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[ready, first], [reply, stop]])
+    catalog = FilesystemSkillCatalog.discover(skill_directory)
+    runner = create_agent_runner(model, catalog, client)
+    request = run_input('查询悟空')
+    stream = runner.stream(request)
+    events: list[ToolExecutionFinished] = []
+    async for event in stream:
+        match event:
+            case ToolExecutionFinished():
+                events.append(event)
+    finished, = events
+    assert finished.success is False
+    assert finished.error_code == 'DB_SERVICE_ERROR'
+
+
+def test_boss_thumbnail_reaches_calculation_and_choices() -> None:
+    from dokkan_agent.infrastructure.dokkan.mappers import summarize_challenge_map
+
+    url = 'https://example.org/boss'
+    enemy = {'name': '弗利萨', 'thumbnail': url}
+    model = {'mapId': 42, 'battles': [{'rounds': [{'enemies': [enemy]}]}]}
+    summary = summarize_challenge_map(model)
+    icons = {'123': 'hero'}
+    payload = {'data': summary}
+    _collect_card_icons('get_boss_detail', payload, icons)
+    assert icons['boss_map:42'] == url
+    call = ToolCall('1', 'calc_card_panel', '{}')
+    data: dict[str, JsonValue] = {'attackResult': {}, 'bossContext': {'bossName': '弗利萨'}}
+    result = ToolResult('1', call.name, {'ok': True, 'parameters': {'cardId': 123}, 'data': data})
+    event = _calculation_result_event(call, result, icons)
+    assert event is not None
+    assert event.data['bossIcon'] == url and event.data['cardIcon'] == 'hero'
+    assert event.data['bossContext'] == {'bossName': '弗利萨', 'bossIcon': url}
+    choices = {'title': '选择', 'question': '阶段', 'options': [{'label': '阶段一 弗利萨', 'reply_text': '甲'}]}
+    question = _extract_clarification(choices, icons)
+    assert question is not None and question.options[0].card_icon == url
+
+
+async def test_failed_card_detail_locks_new_subject_before_validation() -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    post.return_value = {
+        'panelResult': {'attackResult': {'finalValue': 100}}, 'combatSnapshot': {},
+        'translatedPanelRequest': {'cardId': 1034201}, 'semanticRequest': {'cardId': 1034201},
+    }
+    panel = ToolCall('a', 'calc_card_panel', '{"card_id":1034201}')
+    detail = ToolCall('b', 'get_card_detail', '{"card_id":"1034901","api_key":"private-token"}')
+    # 先返回本轮候选，让详情失败来自参数校验，而非跨卡预检。
+    search = ToolCall('s', 'search_cards', '{"query":"力巴"}')
+    searched = ToolCallReady(search)
+    post.side_effect = [post.return_value, {'items': [{'cardId': 1034901}]}]
+    first = ToolCallReady(panel)
+    second = ToolCallReady(detail)
+    end = ModelCompleted('tool_calls')
+    answer = ContentDelta('完成')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[first, end], [answer, stop], [searched, second, end], [answer, stop], [answer, stop]])
+    here = Path(__file__)
+    catalog = FilesystemSkillCatalog.discover(here.parents[2] / 'skills')
+    runner = create_agent_runner(model, catalog, client)
+    base = run_input('首算')
+    result = await runner.run(base)
+    memory = result.updated_working_memory
+    assert memory and 1034201 in memory.card_calc_states
+    switch = ConversationCommand('same-session', 'r2', '选第二张', mode='calc')
+    request = RunInput(switch, base.profile, last_calc_state=result.updated_calc_state, working_memory=memory)
+    switched = await runner.run(request)
+    trace = switched.turn_trace
+    assert trace and trace.steps[0].ok and trace.steps[1].error_code == 'INVALID_ARGUMENTS'
+    assert trace.steps[1].card_id == trace.subject_card_id == 1034901
+    diagnostic = str(trace)
+    assert 'private-token' not in diagnostic and 'api_key' not in diagnostic
+    memory = switched.updated_working_memory
+    assert memory and memory.active_thread and memory.active_thread.subject_card_id == 1034901
+    retry = ConversationCommand('same-session', 'r3', '再查一下')
+    request = RunInput(retry, base.profile, last_calc_state=result.updated_calc_state, working_memory=memory)
+    transcript = switched.turn_transcript
+    assert transcript and transcript.calls[-1].call_id == 'b'
+    assert transcript.calls[-1].error_code == 'INVALID_ARGUMENTS'
+    retried = await runner.run(request)
+    assert retried.activated_skills == ('dokkan-stat-calc',)
+    assert retried.model_calls == 1
+    updated = retried.updated_working_memory
+    assert updated and updated.active_thread and updated.active_thread.subject_card_id == 1034901
+    for sent in model.requests[3:]:
+        contents = ''.join(message.content for message in sent.messages if message.role == MessageRole.SYSTEM)
+        assert '"subjectCardId":1034901' in contents
+        assert '1034201' not in contents and 'otherCardIds' not in contents and '"cardCalc"' not in contents
+
+
+async def test_pure_panel_clears_confirmed_enemy_and_legacy_damage() -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    answer = ContentDelta('面板')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[answer, stop]])
+    catalog = FilesystemSkillCatalog(())
+    runner = create_agent_runner(model, catalog, client)
+    memory = SessionWorkingMemory()
+    memory.bind_subject_card(42)
+    memory.record_active_boss({'bossMapId': 123}, '旧目标')
+    assert memory.active_thread
+    memory.active_thread.confirmed_patch = {'card_id': 42, 'boss_map_id': 123, 'enemy_prop_type': '极体'}
+    base = run_input('排除 Boss')
+    request = RunInput(base.command, base.profile, last_calc_state={'cardId': 42, 'damageCheck': {'bossMapId': 123}}, working_memory=memory)
+    result = await runner.run(request)
+    updated = result.updated_working_memory
+    assert updated and updated.active_thread and updated.active_boss is None
+    assert updated.active_thread.target_enemy is None and updated.active_thread.confirmed_patch == {'card_id': 42}
+    assert result.updated_calc_state == {'cardId': 42}
+    sent, = model.requests
+    names = {tool.name for tool in sent.tools}
+    assert 'calc_battle_damage' not in names and '纯面板' in sent.messages[-2].content
+
+
+async def test_stress_emits_full_panel_and_projects_tiers(skill_directory: Path) -> None:
+    client = create_autospec(DokkanWebClient, instance=True)
+    post = client.post
+    semantic = {'cardId': 42, 'damageCheck': {'bossMapId': 7, 'mode': 'TAKEN'}}
+    panel = {'attackResult': {'finalValue': 123, 'steps': ['细节']}}
+    baseline = {'semanticRequest': semantic, 'translatedPanelRequest': {'cardId': 42}, 'panelResult': panel, 'combatSnapshot': {}}
+    tiers = [{'name': '单维斯', 'steps': ['保留']}]
+    post.return_value = {'baseline': baseline, 'tiers': tiers, 'countermeasures': ['闪避'], 'supportsDefStacking': False, 'stressSummary': '可接'}
+    call = ToolCall('stress', 'stress_test_card', '{"card_id":42,"boss_map_id":7}')
+    ready = ToolCallReady(call)
+    first = ModelCompleted('tool_calls')
+    content = ContentDelta('可以吃住。')
+    stop = ModelCompleted('stop')
+    model = ScriptedModel([[ready, first], [content, stop]])
+    catalog = FilesystemSkillCatalog.discover(skill_directory)
+    runner = create_agent_runner(model, catalog, client)
+    request = run_input('怎么吃住红区古拉必杀')
+    stream = runner.stream(request)
+    cards: list[CalculationResultReady] = []
+    async for event in stream:
+        match event:
+            case CalculationResultReady():
+                cards.append(event)
+    card, = cards
+    assert card.calculation_type == 'panel' and card.parameters == {'cardId': 42}
+    assert card.data['attackResult'] == panel['attackResult'] and card.data['displayFocus'] == 'taken'
+    message, = [item.content for item in model.requests[1].messages if item.role == MessageRole.TOOL]
+    envelope = json.loads(message)
+    result = envelope['result']
+    data = result['data']
+    assert 'parameters' not in result and 'steps' not in data['attackResult']
+    assert data['stressTiers'] == tiers and data['countermeasures'] == ['闪避'] and data['stressSummary'] == '可接'
+    post.assert_awaited_once_with('/agent/calc/stress-evaluate', {'baseRequest': semantic, 'focusMode': 'SURVIVAL', 'stackCountHint': None})

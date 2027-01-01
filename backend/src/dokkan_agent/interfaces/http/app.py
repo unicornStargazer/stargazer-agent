@@ -10,6 +10,7 @@ from dokkan_agent.interfaces.http.error_mapper import ERROR_MAPPINGS, ApiError, 
 from dokkan_agent.interfaces.http.routes import router
 from dokkan_agent.interfaces.http.security_headers import SecurityHeadersMiddleware
 from dokkan_agent.interfaces.http.static_files import register_static_files
+from dokkan_agent.interfaces.qq.routes import qq_router
 
 
 def create_http_app(lifespan: Lifespan[FastAPI], static_directory: Path) -> FastAPI:
@@ -20,7 +21,9 @@ def create_http_app(lifespan: Lifespan[FastAPI], static_directory: Path) -> Fast
     app.add_exception_handler(Exception, handle_error)
     for error_type, _, _, _ in ERROR_MAPPINGS:
         app.add_exception_handler(error_type, handle_error)
+    app.state.qq_bridge = None
     app.include_router(router)
+    app.include_router(qq_router)
 
     @app.get("/health/live")
     async def liveness(request: Request) -> dict[str, bool]:

@@ -235,6 +235,14 @@ class ResponsesDecoder:
         if call.emitted:
             return []
         args = arguments or call.args
+        # 中转完成帧的空占位不能覆盖真实增量。
+        text = isinstance(arguments, str)
+        if call.args and text:
+            final = arguments.strip()
+            buffer = call.args
+            fragments = buffer.strip()
+            if fragments and final in ('', '{}'):
+                args = call.args
         for value in (call.call_id, call.name, args):
             valid = isinstance(value, str)
             if not valid:

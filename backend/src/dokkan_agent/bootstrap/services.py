@@ -33,5 +33,5 @@ def create_http_services(settings: Settings, repository: ConversationRepository,
 
 def _run_profile(profile: ProfileSettings, default_provider_id: str) -> RunProfile:
     provider_id = profile.provider_id or default_provider_id
-    run_profile = RunProfile(profile.id, profile.model, profile.system_prompt, profile.history_limit, profile.supports_tools, provider_id, profile.reasoning_effort)
+    run_profile = RunProfile(profile.id, profile.model, profile.system_prompt, profile.history_limit, profile.supports_tools, provider_id, profile.reasoning_effort, fallback_profile_id=profile.fallback_profile_id)
     return run_profile

@@ -23,7 +23,9 @@ from dokkan_agent.infrastructure.provider.openai_compatible import (
 )
 from dokkan_agent.infrastructure.provider.responses_gateway import OpenAIResponsesGateway
 from dokkan_agent.infrastructure.provider.router import MultiProviderGateway
+from dokkan_agent.infrastructure.qq.onebot_client import OneBotClient
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
+from dokkan_agent.interfaces.qq.bridge import QqBridge
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,7 +84,21 @@ def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport 
                 dokkan_headers = _build_dokkan_headers(dokkan_cfg)
                 dokkan_client = DokkanWebClient(managed_dokkan_http, dokkan_cfg.base_url, dokkan_headers)
             runner = create_agent_runner(gateway, catalog, dokkan_client)
-            app.state.services = create_http_services(settings, repository, runner)
+            services = create_http_services(settings, repository, runner)
+            app.state.services = services
+            qq = settings.qq
+            app.state.qq_bridge = None
+            if qq is not None and qq.enabled:
+                qq_http = httpx.AsyncClient(timeout=qq.request_timeout_seconds, limits=limits, trust_env=False, follow_redirects=False)
+                managed_http = await stack.enter_async_context(qq_http)
+                access = qq.onebot_access_token
+                token = None
+                if access is not None:
+                    token = access.get_secret_value()
+                onebot = OneBotClient(managed_http, qq.onebot_api_base_url, token)
+                bridge = QqBridge(services.conversations, onebot, qq, repository)
+                stack.push_async_callback(bridge.aclose)
+                app.state.qq_bridge = bridge
             descriptors = catalog.descriptors()
             count = len(descriptors)
             server = settings.server
@@ -92,6 +108,7 @@ def create_lifespan(loaded: LoadedSettings, transport: httpx.AsyncBaseTransport 
                 yield
             finally:
                 app.state.started = False
+                app.state.qq_bridge = None
                 del app.state.services
 
     return lifespan

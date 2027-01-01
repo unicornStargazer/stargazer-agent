@@ -1,5 +1,11 @@
 {
   "skillsDirectory": "examples/skills",
+  "qq": {
+    "enabled": false,
+    "onebotApiBaseUrl": "http://127.0.0.1:3001",
+    "allowPrivate": true,
+    "renderImage": true
+  },
   "server": { "host": "127.0.0.1", "port": 3000 },
   "storage": { "databasePath": "data/stargazer-agent.sqlite" },
   "provider": {

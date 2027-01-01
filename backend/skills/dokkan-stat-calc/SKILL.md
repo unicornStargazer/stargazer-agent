@@ -10,8 +10,7 @@ description: 七龙珠爆裂激战（Dokkan Battle）角色攻击/防御面板�
 2. 用 `get_card_detail(card_id=...)` 核对 `rarity`、`highestStateKey`、`forms`；指定觉醒时传 `state_key`。读取 `primarySuper`、`followUpSuper`、`turnPhases`、`passiveEffects`、`antiSuperCountermeasures`、`links`、`linkPresets`、`domains` 和 `normalCounters`。讨论链接时引用真实 Lv.10 效果。
 3. 按 `defaultEnabled` 处理默认条件。仅对 `needsClarification=true` 且用户尚未指定的条件调用 `ask_user_clarification`。每个选项的 `reply_text` 必须带出对应的 `effectId` 或 `turnPhaseKey` 原值。独立条件可多选，互斥项按 `clarificationGroup` 设置同一 `exclusive_group`，按 `stacking` 询问必要层数。
 
-- **稀有度与费数保真**：展示卡片稀有度、Cost、属性时必须严格照抄工具返回的 `rarity`、`cost`、`propType` 原文，严禁凭费数或记忆把 `UR` 改写成 `LR`（Dokkan 中 `58 费` 通常是限定 `UR`/TUR，不是 `LR`；`LR` 通常为 `77 费` 或 `99 费`）。
-- **澄清选项描述干净**：`ask_user_clarification` 选项的标题与描述面向玩家，严禁写入 `cardId=`、`effectId`、`enabled_effect_ids=` 等内部编号；内部编号仅放在 `reply_text` 中。
+- 卡名、属性、费数与稀有度照录工具事实，澄清选项用玩家用语。
 
 ## 计算和追问
 
@@ -27,11 +26,19 @@ description: 七龙珠爆裂激战（Dokkan Battle）角色攻击/防御面板�
 - **永久（`isForever` / ∞）与多回合（≥2 回合）触发被动**：这类被动在前序回合触发后，效果会保留到战斗结束或持续回合结束，下一次登场时**动前防御与动前受击防御就会吃到它**，且仍位于**后置被动乘区**与前置乘区相乘（绝不能并入前置乘区加算）。第 3 回合及以后且已启用此类被动时，后端默认按已触发延续；若前序回合仅叠了部分层数（如上回合 1 层、本回合叠满 3 层），或要测第 1 回合未触发 / 强制指定已触发，用 `pre_action_effect_stacks`（或 `pre_action_effect_ids`）精确指定。仅限 1 回合的受击/攻击被动不可跨回合带入动前。
 - **协同/条件必杀（`extraSupers`）**：若 `get_card_detail` 返回非空 `extraSupers` 且用户确认满足搭档条件（如「有贝吉塔」），必须调用 `calc_card_panel(patch_previous=True, primary_super_skill_id=<skillId>)` 重算，让置顶面板卡片、回合总输出和正文保持完全一致；严禁只在正文里引用联动必杀数值而让面板卡片停留在默认必杀。
 - **按本轮意图决定是否沿用上轮缓存，禁止每轮无条件复用。** 同卡同场景局部微调（如切全链接、改 55% 潜能、改层数）时传 `patch_previous=True`，只填变化项。改为 55% 且采用默认节点时同时传 `potential_percent=55, sa_boost_nodes=6`。继续测算同一 Boss 时传 `display_focus="taken"` 或 `"dealt"`，或传入新的 Boss 参数。
-- 从「测 Boss 承伤」切到「纯算面板 / 只看攻防面板」时，**禁止带入上轮 Boss**。务必核对攻击侧与防御侧被动是否齐全，避免沿用上轮仅为扛伤勾选的残缺条件。优先用 `patch_previous=False` 从头起算。若只需保留卡片条件，可传 `display_focus="both"`、`"attack"` 或 `"defense"` 且不填 Boss 参数，系统自动丢弃上轮 Boss，也可显式传 `clear_boss=True`。换卡或无上轮状态时直接用 `patch_previous=False` 从头起算。工具失败不作为新基准。
+- 转纯面板时重新核对攻防被动，换卡或无基准时用 `patch_previous=False` 起算。仅成功结果可作基准。
 - 指定 Boss 时用 `search_challenges`（红区=究极的危险地带、蓝区=至高的壮阔战役；古拉=克维拉、沙鲁=赛鲁等）、`get_boss_detail` 核对阶段，传 `boss_map_id` 或敌方攻击面板、属性、攻击类型及暴击条件，读取 `damageResult`。独立伤害测算仍用 `calc_battle_damage`。
+- **极限承伤压测与达标方案**：自定义攻击不搜副本。缺 `enemy_prop_type` 时用 `ask_user_clarification` 依次列极速、极技、极知、极力、极体，开放自定义输入，提示回复序号或具体属性。
+  - **自身机制** 属性明确后，先核对 `antiSuperCountermeasures` 与被动文本，说明闪避（回避）、必杀无效化、必杀反击、复活及延迟/鬼魂类主动技的适用攻击、触发条件与概率。
+  - **自身成长** 核对跨回合叠防（`sa_def_stack_count`）、永久或多回合被动（`pre_action_effect_ids`）、主动技、领域与全属性格挡。动前只计受击时已生效的效果。
+  - 「能不能动前吃 X 必杀不死」「怎么吃住」优先直接调 1 次 `stress_test_card(focus_mode="SURVIVAL", enemy_attack_panel=..., enemy_prop_type=..., enemy_attack_type="SUPER")`。换算整数（`2000w=20000000`），平 A 用 `NORMAL`，已知叠防层数传 `stack_count_hint`。
+  - 按 `stressTiers` 的裸接 / 单维斯 / 双维斯 / 叠防 + 维斯各档实算承伤对比队伍血线，区分动前与动后，结合 `countermeasures`、`stressSummary` 给出可行方案。仅引用返回的档位，不再反复微调调用。
+- **单回合输出 / 秒杀 Boss 压测**：
+  - 纯输出（「能不能一回合打 2 亿」）：不搜副本，调 `calc_card_panel(display_focus="attack")`，用 `turnSummary` 的保底（`guaranteedTurn`）、期望（`expectedTurn`）、极限（`maxTurn`）回合总攻及期望有效总攻对比目标，区分单发面板与回合总输出。
+  - 「能不能一回合打死 xx 副本」确认 Boss 和阶段后优先直接调 1 次 `stress_test_card(focus_mode="KILL_CHECK", boss_map_id=..., battle_number=..., phase_number=...)`。必要时先用 `search_challenges`、`get_boss_detail` 确认目标。按 `stressTiers` 的实际回合伤害对比 Boss 血量，结合 `countermeasures`、`stressSummary` 直接给出结论，不反复微调，严禁用原始攻击面板对比血量。
 
 ## 实战结论
 
 本次返回的 `combatSnapshot` 是实战判断的唯一事实源。分别核对动前/动后减伤、全属性格挡、总暴击率与反必杀对策；按 `slot1Verdict` 和 `slot23Verdict` 分别说明一号位与二三号位表现，逐项尊重 `benchmarkVerdicts` 的基准承伤。严禁心算减伤、把概率对策写成必定生效，或与基准承伤矛盾地宣称“稳接红区”。缺少快照或对应基准时明确说明无法判断。
 
-前端已置顶展示面板。正文用 3–5 句交代实际条件、关键站位结论和可选微调，不复述整张卡片或输出长表。`forms` 为空时禁止建议用户“看变身后形态”。说人话：正文严禁出现任何内部代码、效果编号或英文枚举（如 `COMMON_5`、`FULL`、`NONE`、`p-5`/`p-9`、`PASS`/`FAIL`、`SAFE_MIN`/`LETHAL`、`cardId` 等），一律翻译成玩家日常用语（如「常规 5 链接」「全链接」「无链接」「登场支援」「4名金色战士队友」「二三号位稳站」「一号位扛不住红区必杀」）。内部编号只放在工具入参和澄清选项的 `reply_text` 里。
+前端已置顶展示面板。用 3–5 句玩家用语说明实际条件、关键站位和可选微调，不复述整表。仅 `forms` 非空时建议查看变身形态。

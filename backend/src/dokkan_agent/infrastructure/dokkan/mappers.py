@@ -10,7 +10,7 @@ CARD_LIST_FIELDS = (
 CATEGORY_FIELDS = ("categoryId", "categoryName", "categoryNameEn")
 CHALLENGE_LIST_FIELDS = ("eventId", "eventName", "stageCount", "mapCount", "latestStageTime")
 MAP_BRIEF_FIELDS = ("mapId", "difficultyName", "dataStatus")
-ENEMY_FIELDS = ("id", "name", "element", "hp", "atk", "def", "dr", "max_attacks", "base_sa_chance")
+ENEMY_FIELDS = ("thumbnail", "id", "name", "element", "hp", "atk", "def", "dr", "max_attacks", "base_sa_chance")
 
 
 def _as_dict(value: Any) -> dict[str, Any]:

@@ -2,7 +2,7 @@
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 
 from pydantic import ValidationError
@@ -35,6 +35,9 @@ def serialize_tool_result(result: ToolResult) -> str:
     return encoded
 
 
+type PostHook = Callable[[ToolCall, ToolResult, RunContext], ToolResult]
+
+
 class ToolRegistry:
     def __init__(self, tools: Sequence[ExecutableTool]) -> None:
         self._tools = {tool.definition.name: tool for tool in tools}
@@ -49,15 +52,19 @@ class ToolRegistry:
         definitions = tuple(tool.definition for tool in registered)
         return definitions
 
-    async def execute(self, call: ToolCall, context: RunContext) -> ToolResult:
+    async def execute(self, call: ToolCall, context: RunContext, local_result: ToolResult | None = None, post_hook: PostHook | None = None) -> ToolResult:
         """所有调用都消耗次数；可恢复失败交给模型纠正，预算耗尽则直接终止。"""
         budget = context.budget
         budget.consume_tool_execution()
-        result = await self._execute_registered(call, context)
+        result = local_result
+        if result is None:
+            result = await self._execute_registered(call, context)
         try:
             serialize_tool_result(result)
         except (ValueError, TypeError, RecursionError):
             result = self._failure(call, ToolErrorCode.EXECUTION_FAILED, "工具输出格式无效。")
+        if post_hook is not None:
+            result = post_hook(call, result, context)
         # 按模型实际接收的投影结果计费。
         projected = project_tool_result_for_model(result)
         projected_encoded = serialize_tool_result(projected)
@@ -72,11 +79,15 @@ class ToolRegistry:
             result = self._failure(call, ToolErrorCode.UNKNOWN_TOOL, "工具未注册。")
             return result
         try:
-            arguments = _parse_arguments(call.arguments)
+            arguments = parse_tool_arguments(call.arguments)
             output = await tool.execute(arguments, context)
             result = ToolResult(call.id, call.name, payload=output)
             return result
-        except (ValidationError, ValueError, RecursionError):
+        except ValidationError as error:
+            message = _format_validation_error(error)
+            result = self._failure(call, ToolErrorCode.INVALID_ARGUMENTS, message)
+            return result
+        except (ValueError, RecursionError):
             result = self._failure(call, ToolErrorCode.INVALID_ARGUMENTS, "工具参数不符合声明格式。")
             return result
         except SkillAccessError as error:
@@ -96,7 +107,25 @@ class ToolRegistry:
         return result
 
 
-def _parse_arguments(raw: str) -> dict[str, JsonValue]:
+def _format_validation_error(error: ValidationError) -> str:
+    # 仅反馈字段路径和错误类型，避免回显参数值。
+    errors = error.errors(include_input=False, include_context=False)
+    fields: list[str] = []
+    for item in errors[:3]:
+        parts: list[str] = []
+        for part in item['loc']:
+            segment = str(part)
+            parts.append(segment)
+        path = '.'.join(parts)
+        if path:
+            fields.append(f"{path}: {item['type']}")
+    if not fields:
+        return '工具参数不符合声明格式。'
+    detail = '；'.join(fields)
+    return f'工具参数不符合声明格式：{detail}'
+
+
+def parse_tool_arguments(raw: str) -> dict[str, JsonValue]:
     characters = len(raw)
     if characters > MAX_ARGUMENT_CHARACTERS:
         raise ValueError("工具参数过长")

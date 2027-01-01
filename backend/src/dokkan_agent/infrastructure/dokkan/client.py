@@ -6,7 +6,6 @@ from typing import Any
 
 import httpx
 
-
 LOGGER = logging.getLogger(__name__)
 MS_PER_SECOND = 1000
 
@@ -22,8 +21,7 @@ class DokkanWebError(RuntimeError):
     """上游 dokkan-web 调用失败；仅保留安全状态码和简短说明。"""
 
     def __init__(self, code: str, message: str) -> None:
-        parent = super()
-        parent.__init__(message)
+        RuntimeError.__init__(self, message)
         self.code = code
         self.message = message
 
@@ -69,7 +67,27 @@ class DokkanWebClient:
 def _unpack(response: httpx.Response) -> Any:
     status_code = response.status_code
     if status_code >= 400:
-        raise DokkanWebError("DOKKAN_HTTP_ERROR", f"dokkan-web 返回异常状态 HTTP {status_code}。")
+        # 网关可能返回非 JSON 内容，此时保留 HTTP 状态提示。
+        try:
+            details = response.json()
+        except ValueError:
+            details = None
+        code = 'DOKKAN_HTTP_ERROR'
+        message = f'dokkan-web 返回异常状态 HTTP {status_code}。'
+        valid_details = isinstance(details, dict)
+        if valid_details:
+            raw_code = details.get('errorCode')
+            raw_message = details.get('errorMessage')
+            valid_raw_code = isinstance(raw_code, str)
+            if valid_raw_code:
+                error_code = raw_code.strip()
+                code = error_code or code
+            valid_raw_message = isinstance(raw_message, str)
+            if valid_raw_message:
+                error_message = raw_message.strip()
+                if error_message:
+                    message = f'dokkan-web 服务异常（HTTP {status_code}）：{error_message}'
+        raise DokkanWebError(code, message)
     try:
         body = response.json()
     except ValueError:

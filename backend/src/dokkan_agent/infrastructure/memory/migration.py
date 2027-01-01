@@ -24,7 +24,9 @@ CONVERSATIONS_MIGRATION = Migration(1, "001_conversations.sql")
 REQUESTS_MIGRATION = Migration(2, "002_agent_requests.sql")
 CALC_STATE_MIGRATION = Migration(3, "003_session_calc_state.sql")
 WORKING_MEMORY_MIGRATION = Migration(4, "004_session_memory.sql")
-MIGRATIONS = (CONVERSATIONS_MIGRATION, REQUESTS_MIGRATION, CALC_STATE_MIGRATION, WORKING_MEMORY_MIGRATION)
+TRACE_MIGRATION = Migration(5, "005_turn_traces.sql")
+TRANSCRIPT_MIGRATION = Migration(6, "006_turn_transcripts.sql")
+MIGRATIONS = (CONVERSATIONS_MIGRATION, REQUESTS_MIGRATION, CALC_STATE_MIGRATION, WORKING_MEMORY_MIGRATION, TRACE_MIGRATION, TRANSCRIPT_MIGRATION)
 
 
 async def migrate_database(database_path: Path) -> tuple[int, ...]:

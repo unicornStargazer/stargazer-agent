@@ -9,7 +9,11 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     ConversationTurn,
 )
-from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.memory.models import (
+    SessionWorkingMemory,
+    TurnTraceRecord,
+    TurnTranscriptRecord,
+)
 from dokkan_agent.domain.tool.models import JsonValue
 
 
@@ -24,6 +28,7 @@ class RunProfile:
     supports_tools: bool = True  # 文件声明的工具能力；关闭时明确报错，不绕过 Skill 流程。
     provider_id: str | None = None
     reasoning_effort: str | None = None
+    fallback_profile_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.history_limit is not None and self.history_limit < 1:
@@ -37,6 +42,7 @@ class RunInput:
     history: tuple[ConversationTurn, ...] = ()
     last_calc_state: dict[str, JsonValue] | None = None
     working_memory: SessionWorkingMemory | None = None
+    transcripts: tuple[TurnTranscriptRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +55,8 @@ class RunResult:
     activated_skills: tuple[str, ...]
     updated_calc_state: dict[str, JsonValue] | None = None
     updated_working_memory: SessionWorkingMemory | None = None
+    turn_trace: TurnTraceRecord | None = None
+    turn_transcript: TurnTranscriptRecord | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +87,7 @@ class ClarificationOption:
     description: str | None = None
     exclusive_group: str | None = None
     card_icon: str | None = None
+    state_patch: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +129,10 @@ type RunEvent = (
 
 class ModelProtocolError(RuntimeError):
     """模型事件不完整或重复；禁止执行尚未完整结束的工具调用。"""
+
+
+class ClarificationConflict(ValueError):
+    """编号冲突，只携带本地生成的重选提示。"""
 
 
 class ExplicitSkillError(ValueError):

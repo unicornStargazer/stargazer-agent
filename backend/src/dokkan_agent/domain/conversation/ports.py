@@ -9,7 +9,11 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     RequestStatus,
 )
-from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.memory.models import (
+    SessionWorkingMemory,
+    TurnTraceRecord,
+    TurnTranscriptRecord,
+)
 from dokkan_agent.domain.tool.models import JsonValue
 
 
@@ -31,6 +35,13 @@ class RequestRecord:
     attempt: int
     profile_id: str
     response: AssistantReply | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyState:
+    calc_state: dict[str, JsonValue] | None
+    working_memory: SessionWorkingMemory | None
+    transcript: TurnTranscriptRecord | None = None
 
 
 class ConversationRepository(Protocol):
@@ -58,7 +69,15 @@ class ConversationRepository(Protocol):
 
     async def save_working_memory(self, session_id: str, memory: SessionWorkingMemory) -> None: ...
 
-    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: dict[str, JsonValue] | None = None, working_memory: SessionWorkingMemory | None = None) -> None:
+    async def save_turn_trace(self, trace: TurnTraceRecord) -> None: ...
+
+    async def list_turn_traces(self, session_id: str, limit: int = 10) -> tuple[TurnTraceRecord, ...]: ...
+
+    async def get_turn_trace(self, request_id: str) -> TurnTraceRecord | None: ...
+
+    async def list_transcripts(self, session_id: str, topic_id: str | None = None, limit: int = 6) -> tuple[TurnTranscriptRecord, ...]: ...
+
+    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: ReplyState | dict[str, JsonValue] | None = None, trace: TurnTraceRecord | None = None) -> None:
         """原子保存消息、Profile、可重放结果、计算态和工作记忆；None 保留原值。"""
         ...
 

@@ -9,7 +9,8 @@ from dokkan_agent.domain.tool.models import JsonValue, ToolResult
 
 COMPACT_SEARCH_TOOLS = {'search_cards', 'search_challenges', 'search_categories'}
 COMPACT_THRESHOLD_CHARS = 1200
-PROJECTED_TOOLS = {'calc_card_panel', 'calc_battle_damage', 'get_card_detail', 'search_cards'}
+PANEL_TOOLS = {'calc_card_panel', 'stress_test_card'}
+PROJECTED_TOOLS = {*PANEL_TOOLS, 'calc_battle_damage', 'get_card_detail', 'search_cards'}
 PANEL_RESULTS = ('attackResult', 'defenseResult')
 DEFENSE_RESULTS = ('preAction', 'preActionOnHit', 'postActionGuaranteed', 'postActionMax')
 DAMAGE_RESULTS = ('takenResult', 'preActionTakenResult', 'dealtResult')
@@ -17,25 +18,21 @@ CARD_IMAGES = ('cardIcon', 'bannerUrl', 'artUrl')
 
 
 def _strip_steps(group: JsonValue, fields: tuple[str, ...]) -> None:
-    valid = isinstance(group, dict)
-    if not valid:
-        return
-    for field in fields:
-        node = group.get(field)
-        valid_node = isinstance(node, dict)
-        if valid_node:
-            node.pop('steps', None)
+    match group:
+        case dict():
+            for field in fields:
+                node = group.get(field)
+                match node:
+                    case dict():
+                        node.pop('steps', None)
 
 
 def _project_data(name: str, data: dict[str, JsonValue]) -> None:
-    if name == 'calc_card_panel':
+    if name in PANEL_TOOLS:
         _strip_steps(data, PANEL_RESULTS)
-        attacks = data.get('superAttacks')
-        is_list = isinstance(attacks, list)
-        if is_list:
-            for item in attacks:
-                is_attack = isinstance(item, dict)
-                if is_attack:
+        match data:
+            case {'superAttacks': list() as attacks}:
+                for item in attacks:
                     _strip_steps(item, ('panelResult',))
         defense = data.get('defenseBreakdown')
         damage = data.get('damageResult')
@@ -47,26 +44,27 @@ def _project_data(name: str, data: dict[str, JsonValue]) -> None:
         for field in CARD_IMAGES:
             data.pop(field, None)
     elif name == 'search_cards':
-        items = data.get('items')
-        valid_list = isinstance(items, list)
-        if valid_list:
-            for item in items:
-                valid_item = isinstance(item, dict)
-                if valid_item:
-                    item.pop('cardIcon', None)
+        match data:
+            case {'items': list() as items}:
+                for item in items:
+                    match item:
+                        case dict():
+                            item.pop('cardIcon', None)
 
 
 def project_tool_result_for_model(result: ToolResult) -> ToolResult:
-    valid_payload = isinstance(result.payload, dict)
-    if not result.success or not valid_payload or result.name not in PROJECTED_TOOLS:
+    if not result.success or result.name not in PROJECTED_TOOLS:
         return result
-    payload = deepcopy(result.payload)
-    if result.name == 'calc_card_panel':
+    match result.payload:
+        case dict() as original:
+            payload = deepcopy(original)
+        case _:
+            return result
+    if result.name in PANEL_TOOLS:
         payload.pop('parameters', None)
-    data = payload.get('data')
-    valid_data = isinstance(data, dict)
-    if valid_data:
-        _project_data(result.name, data)
+    match payload:
+        case {'data': dict() as data}:
+            _project_data(result.name, data)
     projected = replace(result, payload=payload)
     return projected
 

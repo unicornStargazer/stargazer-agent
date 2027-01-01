@@ -4,21 +4,31 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, create_autospec
 
+import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from dokkan_agent.application.runtime.context import RunContext
+from dokkan_agent.application.runtime.hooks import run_pre_tool_hooks
 from dokkan_agent.application.runtime.intent_router import IntentRouter
+from dokkan_agent.application.runtime.scenario_compiler import ScenarioCompiler
 from dokkan_agent.application.skill.service import SkillService
 from dokkan_agent.application.tool.function_tool import FunctionTool, ToolParameters
 from dokkan_agent.application.tool.registry import ToolRegistry, serialize_tool_result
 from dokkan_agent.domain.agent.budget import BudgetExceeded, RunBudget, RunLimits
 from dokkan_agent.domain.tool.models import JsonValue, ToolCall, ToolErrorCode
-from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient, DokkanWebError
+from dokkan_agent.infrastructure.dokkan.client import DokkanWebClient, DokkanWebError, _unpack
 from dokkan_agent.infrastructure.dokkan.mappers import summarize_challenge_map
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
-from dokkan_agent.infrastructure.tool.dokkan_calc_tools import create_dokkan_calc_tools
-from dokkan_agent.infrastructure.tool.dokkan_tools import create_dokkan_query_tools
+from dokkan_agent.infrastructure.tool.dokkan_calc_tools import (
+    CalcDamageParameters,
+    CalcPanelParameters,
+    create_dokkan_calc_tools,
+)
+from dokkan_agent.infrastructure.tool.dokkan_tools import (
+    GetCardDetailParameters,
+    create_dokkan_query_tools,
+)
 from dokkan_agent.infrastructure.tool.echo_tool import create_echo_tool
 from dokkan_agent.infrastructure.tool.skill_tools import create_skill_tools
 
@@ -245,6 +255,13 @@ def dokkan() -> tuple[ToolRegistry, RunContext, AsyncMock]:
 
 type DokkanFixture = tuple[ToolRegistry, RunContext, AsyncMock]
 
+
+def _mapping(value: JsonValue) -> dict[str, JsonValue]:
+    match value:
+        case dict():
+            return value
+        case _:
+            raise AssertionError('工具响应缺少对象')
 
 async def invoke(dokkan: DokkanFixture, name: str, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
     registry, context, _ = dokkan
@@ -476,10 +493,11 @@ async def test_standalone_damage_keeps_existing_route_and_state(dokkan: DokkanFi
     output = await invoke(dokkan, 'calc_battle_damage', {'player_defense_panel': 100000, 'enemy_attack_panel': 150000})
     post.assert_awaited_once()
     assert post.await_args is not None and post.await_args.args[0] == '/calc/damage'
-    data = output['data']
+    data = _mapping(output['data'])
     assert data['taken'] == 50000
     assert data['displayFocus'] == 'taken'
-    assert data['bossContext']['enemyAttackType'] == 'SUPER'
+    boss = _mapping(data['bossContext'])
+    assert boss['enemyAttackType'] == 'SUPER'
     assert output['parameters'] == post.await_args.args[1]
     assert context.calc_state == {'cardId': 42}
     assert post.return_value == {'taken': 50000}
@@ -506,7 +524,8 @@ async def test_standalone_damage_shares_boss_conditions_before_and_after_action(
     }
     output = await invoke(dokkan, 'calc_battle_damage', arguments)
     post.assert_awaited_once_with('/calc/damage', expected)
-    assert output['data']['bossContext'] == {**enemy, 'bossName': '克维拉', 'enemyPropType': 'STR'}
+    data = _mapping(output['data'])
+    assert data['bossContext'] == {**enemy, 'bossName': '克维拉', 'enemyPropType': 'STR'}
 
 
 async def test_panel_keeps_display_fields_local_and_uses_semantic_boss_conditions(dokkan: DokkanFixture) -> None:
@@ -522,10 +541,11 @@ async def test_panel_keeps_display_fields_local_and_uses_semantic_boss_condition
     post.return_value = {'semanticRequest': semantic, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
     output = await invoke(dokkan, 'calc_card_panel', arguments)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
-    data = output['data']
+    data = _mapping(output['data'])
     assert data['displayFocus'] == 'taken'
     assert data['bossContext'] == {**enemy, 'bossName': '克维拉(最终型态)', 'enemyAttackType': 'SUPER'}
-    assert data['bossContext']['enemyCritical'] is True
+    boss = _mapping(data['bossContext'])
+    assert boss['enemyCritical'] is True
 
 
 async def test_panel_infers_focus_and_enemy_type_from_damage_result(dokkan: DokkanFixture) -> None:
@@ -535,8 +555,9 @@ async def test_panel_infers_focus_and_enemy_type_from_damage_result(dokkan: Dokk
         'combatSnapshot': {}, 'damageResult': {'mode': 'TAKEN', 'enemyPropType': 'STR'},
     }
     output = await invoke(dokkan, 'calc_card_panel', {'card_id': 42})
-    assert output['data']['displayFocus'] == 'taken'
-    assert output['data']['bossContext'] == {'enemyPropType': 'STR'}
+    data = _mapping(output['data'])
+    assert data['displayFocus'] == 'taken'
+    assert data['bossContext'] == {'enemyPropType': 'STR'}
 
 
 def test_summarize_challenge_map_merges_enemy_and_round_skills() -> None:
@@ -550,13 +571,14 @@ def test_summarize_challenge_map_merges_enemy_and_round_skills() -> None:
 @pytest.mark.parametrize(('focus', 'clear_boss'), [('both', False), ('attack', False), ('defense', False), (None, False), ('taken', True)])
 async def test_patch_pure_panel_drops_previous_boss_target(dokkan: DokkanFixture, focus: str | None, clear_boss: bool) -> None:
     _, context, post = dokkan
-    expected = {'cardId': 42, 'linkPreset': 'FULL', 'enabledEffectIds': ['guard']}
+    expected: dict[str, JsonValue] = {'cardId': 42, 'linkPreset': 'FULL', 'enabledEffectIds': ['guard']}
     context.calc_state = {**expected, 'damageCheck': {'mode': 'TAKEN', 'bossMapId': 7, 'enemyCritical': True}}
     changes: dict[str, JsonValue] = {'patch_previous': True, 'display_focus': focus, 'clear_boss': clear_boss}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
     output = await invoke(dokkan, 'calc_card_panel', changes)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
-    assert 'bossContext' not in output['data']
+    data = _mapping(output['data'])
+    assert 'bossContext' not in data
     assert context.calc_state == expected
     assert 'damageCheck' not in context.calc_state
 
@@ -564,7 +586,7 @@ async def test_patch_pure_panel_drops_previous_boss_target(dokkan: DokkanFixture
 async def test_patch_keeps_previous_boss_when_continuing_taken_focus(dokkan: DokkanFixture) -> None:
     """继续测红区古拉承伤时只调整潜能和默认节点。"""
     _, context, post = dokkan
-    check = {'mode': 'TAKEN', 'bossMapId': 7, 'phaseNumber': 2, 'enemyCritical': True}
+    check: dict[str, JsonValue] = {'mode': 'TAKEN', 'bossMapId': 7, 'phaseNumber': 2, 'enemyCritical': True}
     context.calc_state = {'cardId': 42, 'potentialPercent': 100, 'damageCheck': check}
     expected = {'cardId': 42, 'potentialPercent': 55, 'saBoostNodes': 6, 'damageCheck': check}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
@@ -577,7 +599,7 @@ async def test_panel_maps_defense_stacks_independently(dokkan: DokkanFixture, co
     _, _, post = dokkan
     expected = {'cardId': 42, 'saStackCount': 4, 'saDefStackCount': count}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
-    params = {'card_id': 42, 'sa_stack_count': 4, 'sa_def_stack_count': count}
+    params: dict[str, JsonValue] = {'card_id': 42, 'sa_stack_count': 4, 'sa_def_stack_count': count}
     await invoke(dokkan, 'calc_card_panel', params)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
 
@@ -590,7 +612,7 @@ PRE_ACTION_CASES = [
 
 
 @pytest.mark.parametrize('inputs, mapped', PRE_ACTION_CASES)
-async def test_panel_maps_pre_action_effects(dokkan: DokkanFixture, inputs: dict, mapped: dict) -> None:
+async def test_panel_maps_pre_action_effects(dokkan: DokkanFixture, inputs: dict[str, JsonValue], mapped: dict[str, JsonValue]) -> None:
     _, _, post = dokkan
     expected = {'cardId': 42, **mapped}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
@@ -601,7 +623,7 @@ async def test_panel_maps_pre_action_effects(dokkan: DokkanFixture, inputs: dict
 
 async def test_patch_switching_boss_map_discards_stale_boss_modifiers(dokkan: DokkanFixture) -> None:
     _, context, post = dokkan
-    check = {'mode': 'TAKEN', 'bossMapId': 7, 'enemyCritical': True, 'enemySuperAtkRaisePct': 50}
+    check: dict[str, JsonValue] = {'mode': 'TAKEN', 'bossMapId': 7, 'enemyCritical': True, 'enemySuperAtkRaisePct': 50}
     context.calc_state = {'cardId': 42, 'damageCheck': check}
     expected = {'cardId': 42, 'damageCheck': {'mode': 'TAKEN', 'bossMapId': 9}}
     post.return_value = {'semanticRequest': expected, 'translatedPanelRequest': {}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}}
@@ -637,7 +659,193 @@ async def test_routed_panel_isolates_boss_and_preserves_matching_name(dokkan: Do
     output = await invoke(dokkan, 'calc_card_panel', changes)
     post.assert_awaited_once_with('/agent/calc/evaluate', expected)
     if target == 7:
+        assert memory.active_boss is not None
         assert memory.active_boss.boss_name == '旧目标'
-        assert output['data']['bossContext']['bossName'] == '旧目标'
+        data = _mapping(output['data'])
+        boss = _mapping(data['bossContext'])
+        assert boss['bossName'] == '旧目标'
     else:
         assert memory.active_boss is None or memory.active_boss.boss_name is None
+
+
+def test_http_database_error() -> None:
+    body = {'errorCode': 'DB_SERVICE_ERROR', 'errorMessage': '数据库查询异常，请稍后重试'}
+    response = httpx.Response(500, json=body)
+    expected = pytest.raises(DokkanWebError)
+    with expected as caught:
+        _unpack(response)
+    assert caught.value.code == 'DB_SERVICE_ERROR'
+    assert '数据库查询异常，请稍后重试' in caught.value.message
+
+
+async def test_service_error_and_missing_card(dokkan: DokkanFixture) -> None:
+    _, _, post = dokkan
+    failure = DokkanWebError('DB_SERVICE_ERROR', '数据库查询异常')
+    post.side_effect = [failure, None]
+    search = await invoke(dokkan, 'search_cards', {'keyword': '悟空'})
+    assert search['ok'] is False
+    assert search['service_error'] is True
+    detail = await invoke(dokkan, 'get_card_detail', {'card_id': 42})
+    assert detail['ok'] is False
+    assert detail['error_code'] == 'NOT_FOUND'
+    assert detail['service_error'] is False
+
+
+TOOL_ERROR_CASES = [
+    ('DOKKAN_BUSINESS_ERROR', '敌方属性不能为空', False),
+    ('DB_SERVICE_ERROR', '数据库查询异常', True),
+]
+
+
+@pytest.mark.parametrize(('code', 'message', 'expected'), TOOL_ERROR_CASES)
+async def test_tool_error_classification(dokkan: DokkanFixture, code: str, message: str, expected: bool) -> None:
+    _, _, post = dokkan
+    post.side_effect = DokkanWebError(code, message)
+    panel = await invoke(dokkan, 'calc_card_panel', {'card_id': 42})
+    search = await invoke(dokkan, 'search_cards', {'keyword': '悟空'})
+    for result in (panel, search):
+        assert result['ok'] is False
+        assert result['service_error'] is expected
+        assert result['error_code'] == code
+        assert result['error_message'] == message
+
+
+async def test_validation_error_reports_field_without_value(tools: ToolRegistry) -> None:
+    limits = RunLimits()
+    budget = RunBudget(limits)
+    context = RunContext(budget)
+    raw = json.dumps({'text': 'ok', 'extra': 'private-value'})
+    call = ToolCall('invalid', 'echo_text', raw)
+    result = await tools.execute(call, context)
+    assert result.error and result.error.code == ToolErrorCode.INVALID_ARGUMENTS
+    assert 'extra: extra_forbidden' in result.error.message
+    assert 'private-value' not in result.error.message
+
+
+@pytest.mark.parametrize('model', [GetCardDetailParameters, CalcPanelParameters])
+@pytest.mark.parametrize('data', [{'card_id': '1034901'}, {'cardId': 1034901}, {'card_id': 1034901.0}, {'card_id': ' 1034901 '}])
+def test_card_argument_compatibility(model: type[GetCardDetailParameters | CalcPanelParameters], data: dict[str, object]) -> None:
+    params = model.model_validate({**data, 'stateKey': 'eza'})
+    assert params.card_id == 1034901
+    assert params.state_key == 'eza'
+
+
+@pytest.mark.parametrize('model', [GetCardDetailParameters, CalcPanelParameters])
+def test_invalid_card_argument(model: type[GetCardDetailParameters | CalcPanelParameters]) -> None:
+    error = pytest.raises(ValidationError)
+    with error:
+        model.model_validate({'card_id': 'abc'})
+
+
+def test_scenario_compiler_resets_target_and_syncs_default_nodes() -> None:
+    previous: dict[str, JsonValue] = {'cardId': 42, 'potentialPercent': 100, 'saBoostNodes': 15, 'damageCheck': {'bossMapId': 7, 'phaseNumber': 3}}
+    changes = {'potential_percent': 55, 'boss_map_id': 8}
+    payload = ScenarioCompiler.compile_panel_payload(changes, {'patch_previous': True}, previous)
+    assert payload == {'cardId': 42, 'potentialPercent': 55, 'saBoostNodes': 6, 'damageCheck': {'bossMapId': 8, 'mode': 'TAKEN'}}
+    assert previous['damageCheck'] == {'bossMapId': 7, 'phaseNumber': 3}
+
+
+@pytest.mark.parametrize('phase', ['late', 'turn3', 'turn_3_on', 'after_3'])
+def test_persistent_effects_respect_switches_and_explicit_empty(phase: str) -> None:
+    profile = {'passiveEffects': [{'effectId': 'a', 'isForever': True}, {'effectId': 'b', 'isForever': True, 'defaultEnabled': True}, {'effectId': 'c', 'isForever': False}]}
+    payload = {'turnPhaseKey': phase, 'enabledEffectIds': ['a', 'c'], 'disabledEffectIds': ['b']}
+    ids = ScenarioCompiler.derive_persistent_pre_action(profile, payload)
+    assert ids == ['a']
+    explicit = ScenarioCompiler.derive_persistent_pre_action(profile, {**payload, 'preActionEffectIds': []})
+    early = ScenarioCompiler.derive_persistent_pre_action(profile, {**payload, 'turnPhaseKey': 'turn1'})
+    assert explicit == early == []
+
+
+@pytest.mark.parametrize(('focus', 'mode'), [('SURVIVAL', 'TAKEN'), ('KILL_CHECK', 'DEALT')])
+async def test_stress_reuses_card_and_target(dokkan: DokkanFixture, focus: str, mode: str) -> None:
+    _, context, post = dokkan
+    memory = context.working_memory
+    memory.record_card_calc(42, {'cardId': 42, 'turnPhaseKey': 'late', 'ki': 18})
+    memory.record_active_boss({'bossMapId': 7, 'mode': 'BOTH'}, '旧目标')
+    context.card_detail_cache[42, None] = {'data': {'passiveEffects': [{'effectId': 'hit', 'isForever': True, 'defaultEnabled': True}]}}
+    damage = {'bossMapId': 7, 'mode': mode, 'enemyAttackPanel': 123.5, 'enemyPropType': '极体'}
+    base = {'cardId': 42, 'turnPhaseKey': 'late', 'ki': 18, 'preActionEffectIds': ['hit'], 'damageCheck': damage}
+    baseline = {'semanticRequest': base, 'translatedPanelRequest': {'cardId': 42}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}, 'damageResult': {}}
+    post.return_value = {'baseline': baseline, 'tiers': [{'tier': 1}], 'countermeasures': ['闪避'], 'supportsDefStacking': True, 'stressSummary': '可接'}
+    args: dict[str, JsonValue] = {'cardId': '42', 'enemy_attack_panel': '123.5', 'enemy_prop_type': '极体', 'focus_mode': focus, 'stack_count_hint': 4}
+    output = await invoke(dokkan, 'stress_test_card', args)
+    post.assert_awaited_once_with('/agent/calc/stress-evaluate', {'baseRequest': base, 'focusMode': focus, 'stackCountHint': 4})
+    data = _mapping(output['data'])
+    expected_focus = mode.lower()
+    assert data['displayFocus'] == expected_focus
+    assert data['stressTiers'] == [{'tier': 1}] and data['supportsDefStacking'] is True
+    assert data['preActionNote'] == '中后期默认以下永久被动已在动前触发：hit'
+    assert memory.active_boss and memory.active_boss.damage_check == damage
+    assert context.tool_success_counts == {'stress_test_card': 1}
+    await invoke(dokkan, 'stress_test_card', args)
+    blocked = await invoke(dokkan, 'stress_test_card', args)
+    assert blocked['error_code'] == 'CALC_LIMIT_REACHED' and post.await_count == 2
+
+
+@pytest.mark.parametrize(('code', 'service'), [('DOKKAN_BUSINESS_ERROR', False), ('DOKKAN_TIMEOUT', True)])
+async def test_stress_failure_does_not_consume_budget(dokkan: DokkanFixture, code: str, service: bool) -> None:
+    _, context, post = dokkan
+    post.side_effect = DokkanWebError(code, '失败')
+    output = await invoke(dokkan, 'stress_test_card', {'card_id': 42})
+    assert output['service_error'] is service and not context.tool_success_counts
+
+
+async def test_first_stress_with_panel_options_and_null_counters(dokkan: DokkanFixture) -> None:
+    _, _, post = dokkan
+    args: dict[str, JsonValue] = {
+        'card_id': 42, 'state_key': 'eza', 'potential_percent': 79, 'link_preset': 'FULL',
+        'sa_def_stack_count': 4, 'skill_orb_def': 400, 'support_def_pct': 20, 'active_domain_ids': [7],
+        'item_dr_pct': 40, 'enemy_base_super_atk': 20000000, 'enemy_prop_type': '极体',
+    }
+    base = {
+        'cardId': 42, 'stateKey': 'eza', 'potentialPercent': 79, 'linkPreset': 'FULL',
+        'saDefStackCount': 4, 'skillOrbDef': 400, 'activeDomainIds': [7],
+        'manualAdjustments': {'supportDefPct': 20, 'itemDrPct': 40},
+        'damageCheck': {'mode': 'TAKEN', 'enemyBaseSuperAtk': 20000000, 'enemyPropType': '极体'},
+    }
+    baseline = {'semanticRequest': base, 'translatedPanelRequest': {'cardId': 42}, 'panelResult': {'attackResult': {}}, 'combatSnapshot': {}, 'damageResult': {}}
+    post.return_value = {'baseline': baseline, 'tiers': [], 'countermeasures': None, 'supportsDefStacking': False, 'stressSummary': '无反制'}
+    output = await invoke(dokkan, 'stress_test_card', args)
+    post.assert_awaited_once_with('/agent/calc/stress-evaluate', {'baseRequest': base, 'focusMode': 'SURVIVAL', 'stackCountHint': None})
+    data = _mapping(output['data'])
+    assert data['countermeasures'] == []
+
+
+@pytest.mark.parametrize('raw', ['AGL,e', 'e,AGL', 'EXT AGL', 'EXT-AGL', 'EXTREME AGL', 'EXTREME_AGL', '极系 AGL', '极 AGL', '极速（极系 AGL）'])
+def test_prop_normalization_before_validation(raw: str) -> None:
+    """面板、伤害双方都使用统一属性名。"""
+    panel = CalcPanelParameters(enemy_prop_type=raw)
+    damage = CalcDamageParameters(player_prop_type='STR,s', enemy_prop_type=raw)
+    assert damage.player_prop_type == '超力'
+    assert panel.enemy_prop_type == damage.enemy_prop_type == '极速'
+
+
+@pytest.mark.parametrize('raw', ['速', '极系', 'AGL', '极速/超力', 'EXT AGL STR', '20', None, 20])
+def test_ambiguous_or_incomplete_prop_unchanged(raw: object) -> None:
+    """单边、冲突及非文本输入不推断阵营。"""
+    normalized = ScenarioCompiler.normalize_prop_type(raw)
+    assert normalized == raw
+
+
+@pytest.mark.parametrize('name', ['stress_test_card', 'calc_card_panel'])
+@pytest.mark.parametrize('field,value', [('api_key', None), ('player_defense_panel', 500000), ('enemy_defense', 1)])
+async def test_spillover_keeps_extra_errors(dokkan: DokkanFixture, name: str, field: str, value: JsonValue) -> None:
+    """未知键与有实际效果的伤害参数必须交由注册表拒绝。"""
+    registry, context, post = dokkan
+    raw = json.dumps({'card_id': 1034901, 'critical': False, field: value})
+    call = ToolCall('c', name, raw)
+    prepared = run_pre_tool_hooks(call, context)
+    result = await registry.execute(prepared.call, context)
+    assert result.error and f'{field}: extra_forbidden' in result.error.message
+    post.assert_not_awaited()
+
+
+async def test_unconfirmed_invalid_detail(dokkan: DokkanFixture) -> None:
+    """无锁定卡号时保留原值，由工具报告类型错误。"""
+    registry, context, post = dokkan
+    call = ToolCall('d', 'get_card_detail', '{"card_id":"abc"}')
+    prepared = run_pre_tool_hooks(call, context)
+    assert prepared.call == call
+    result = await registry.execute(prepared.call, context)
+    assert result.error and 'card_id: int_type' in result.error.message
+    post.assert_not_awaited()

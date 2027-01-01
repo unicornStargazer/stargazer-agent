@@ -201,6 +201,26 @@ async def test_tool_loop_keeps_reasoning_usage_and_all_visible_content(tmp_path:
             assert saved['usage'] == {'inputTokens': 4, 'outputTokens': 6, 'totalTokens': 10}
             serialized_payload_2 = json.dumps(requests[0], ensure_ascii=False)
             assert 'ANALYSIS_BODY' not in serialized_payload_2
+            listing = await client.get('/api/debug/traces?sessionId=s&limit=1')
+            detail = await client.get('/api/debug/traces/r')
+            assert listing.status_code == detail.status_code == 200
+            body = listing.json()
+            record = detail.json()
+            assert body == {'traces': [record]}
+            assert record['requestId'] == 'r' and record['modelCalls'] == 2
+            assert record['steps'][0]['argKeys'] == ['name']
+            for secret in ('analysis-test', 'ANALYSIS_BODY', '分析', '公开摘要', '最终回答'):
+                assert secret not in listing.text and secret not in detail.text
+            for suffix in ('?sessionId=s&limit=0', '?sessionId=s&limit=51', '?sessionId=..', '/bad..id'):
+                invalid = await client.get('/api/debug/traces' + suffix)
+                assert invalid.status_code == 400
+            empty = await client.get('/api/debug/traces?sessionId=other')
+            empty_body = empty.json()
+            assert empty.status_code == 200 and empty_body == {'traces': []}
+            for suffix in ('', '/', '?sessionId=', '/missing'):
+                missing = await client.get('/api/debug/traces' + suffix)
+                error = missing.json()
+                assert missing.status_code == 404 and error['error']['code'] == 'TRACE_NOT_FOUND'
 
 
 async def test_static_files_cannot_escape_and_api_never_returns_html(tmp_path: Path, configuration: dict[str, Any]) -> None:

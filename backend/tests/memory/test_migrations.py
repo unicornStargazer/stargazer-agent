@@ -28,7 +28,7 @@ async def test_migrations_preserve_legacy_records_and_are_idempotent(tmp_path: P
     database = tmp_path / 'legacy.sqlite'
     build_legacy_database(database, with_metadata)
     applied_migrations = await migrate_database(database)
-    assert applied_migrations == (1, 2, 3, 4)
+    assert applied_migrations == (1, 2, 3, 4, 5, 6)
     applied_migrations_2 = await migrate_database(database)
     assert applied_migrations_2 == ()
     database_connection = sqlite3.connect(database)
@@ -78,7 +78,7 @@ async def test_future_version_is_rejected_without_rewriting_data(tmp_path: Path)
     with database_connection_2 as connection:
         cursor = connection.execute('SELECT version FROM agent_schema_migrations ORDER BY version')
         fetchall = cursor.fetchall()
-        assert fetchall == [(1,), (2,), (3,), (4,), (99,)]
+        assert fetchall == [(1,), (2,), (3,), (4,), (5,), (6,), (99,)]
 
 
 async def test_request_constraints_and_session_cascade(tmp_path: Path) -> None:
@@ -132,7 +132,7 @@ async def test_v2_upgrade_adds_one_calc_state_per_session_with_cascade(tmp_path:
         connection.execute('DELETE FROM agent_schema_migrations WHERE version >= 3')
         connection.execute("INSERT INTO conversation_sessions VALUES ('s', NULL, 1, 1)")
     applied = await migrate_database(database)
-    assert applied == (3, 4)
+    assert applied == (3, 4, 5, 6)
     with connection:
         connection.execute('PRAGMA foreign_keys = ON')
         insert = 'INSERT INTO conversation_calc_states(session_id, state_json, updated_at_ms) VALUES (?, ?, ?)'
@@ -155,15 +155,56 @@ async def test_v3_upgrade_adds_working_memory_table_with_cascade(tmp_path: Path)
     connection = sqlite3.connect(database)
     with connection:
         connection.execute('DROP TABLE conversation_working_memory')
-        connection.execute('DELETE FROM agent_schema_migrations WHERE version = 4')
+        connection.execute('DELETE FROM agent_schema_migrations WHERE version >= 4')
         connection.execute("INSERT INTO conversation_sessions VALUES ('s', NULL, 1, 1)")
     applied = await migrate_database(database)
-    assert applied == (4,)
+    assert applied == (4, 5, 6)
     with connection:
         connection.execute('PRAGMA foreign_keys = ON')
         connection.execute("INSERT INTO conversation_working_memory VALUES ('s', '{}', 2)")
         connection.execute("DELETE FROM conversation_sessions WHERE session_id = 's'")
         cursor = connection.execute('SELECT * FROM conversation_working_memory')
+        remaining = cursor.fetchall()
+        assert remaining == []
+    connection.close()
+
+
+async def test_v4_upgrade_adds_turn_traces_with_cascade(tmp_path: Path) -> None:
+    database = tmp_path / 'v4.sqlite'
+    await migrate_database(database)
+    connection = sqlite3.connect(database)
+    with connection:
+        connection.execute('DROP TABLE agent_turn_traces')
+        connection.execute('DROP TABLE agent_turn_transcripts')
+        connection.execute('DELETE FROM agent_schema_migrations WHERE version >= 5')
+        connection.execute("INSERT INTO conversation_sessions VALUES ('s', NULL, 1, 1)")
+    applied = await migrate_database(database)
+    assert applied == (5, 6)
+    with connection:
+        connection.execute('PRAGMA foreign_keys = ON')
+        connection.execute("INSERT INTO agent_turn_traces VALUES ('s', 'r', 1, '{}', 2)")
+        connection.execute("DELETE FROM conversation_sessions WHERE session_id = 's'")
+        cursor = connection.execute('SELECT * FROM agent_turn_traces')
+        remaining = cursor.fetchall()
+        assert remaining == []
+    connection.close()
+
+
+async def test_v5_upgrade_adds_turn_transcripts_with_cascade(tmp_path: Path) -> None:
+    database = tmp_path / 'v5.sqlite'
+    await migrate_database(database)
+    connection = sqlite3.connect(database)
+    with connection:
+        connection.execute('DROP TABLE agent_turn_transcripts')
+        connection.execute('DELETE FROM agent_schema_migrations WHERE version = 6')
+        connection.execute("INSERT INTO conversation_sessions VALUES ('s', NULL, 1, 1)")
+    applied = await migrate_database(database)
+    assert applied == (6,)
+    with connection:
+        connection.execute('PRAGMA foreign_keys = ON')
+        connection.execute("INSERT INTO agent_turn_transcripts VALUES ('s', 1, 'topic', '{}', 2)")
+        connection.execute("DELETE FROM conversation_sessions WHERE session_id = 's'")
+        cursor = connection.execute('SELECT * FROM agent_turn_transcripts')
         remaining = cursor.fetchall()
         assert remaining == []
     connection.close()

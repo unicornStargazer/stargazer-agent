@@ -86,9 +86,10 @@ class ProfileSettings(FileSettings):
     history_limit: PositiveSafeInt | None = None
     supports_tools: bool = True
     provider_id: ProfileId | None = None
+    fallback_profile_id: ProfileId | None = None
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
 
-    @field_validator("history_limit", "system_prompt", "provider_id", "reasoning_effort", mode="before")
+    @field_validator("fallback_profile_id", "history_limit", "system_prompt", "provider_id", "reasoning_effort", mode="before")
     @classmethod
     def reject_explicit_null(cls, value: object) -> object:
         # 默认值可以表示未提供；JSON 明确给 null 与旧 TS 一样视为配置错误。
@@ -113,6 +114,12 @@ class AgentSettings(FileSettings):
             raise ValueError("profiles 中的 id 不能重复")
         if self.default_profile_id not in identifiers:
             raise ValueError("defaultProfileId 必须引用 profiles 中的配置")
+        for profile in self.profiles:
+            fallback_id = profile.fallback_profile_id
+            if fallback_id is None:
+                continue
+            if fallback_id == profile.id or fallback_id not in unique_identifiers:
+                raise ValueError("fallbackProfileId 必须引用其他已配置模型")
         return self
 
 
@@ -149,6 +156,31 @@ class DokkanWebSettings(FileSettings):
         return normalized
 
 
+class QqSettings(FileSettings):
+    enabled: bool = False
+    onebot_api_base_url: NonEmptyText
+    onebot_access_token: SecretStr | None = Field(default=None, repr=False)
+    webhook_secret: SecretStr | None = Field(default=None, repr=False)
+    bot_qq: PositiveSafeInt | None = None
+    allowed_group_ids: list[PositiveSafeInt] = Field(default_factory=list)
+    allow_private: bool = True
+    render_image: bool = True
+    chrome_path: NonEmptyText | None = None
+    profile_id: ProfileId | None = None
+    request_timeout_seconds: Annotated[int, Field(ge=5, le=300)] = 120
+
+    @field_validator("onebot_api_base_url")
+    @classmethod
+    def validate_api_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0:
+            raise ValueError("qq.onebotApiBaseUrl 必须是 HTTP(S) 地址")
+        if parsed.username is not None or "?" in value or "#" in value or " " in parsed.netloc:
+            raise ValueError("qq.onebotApiBaseUrl 不能包含凭据、查询参数或片段")
+        normalized = value.rstrip("/")
+        return normalized
+
+
 class Settings(FileSettings):
     """兼容既有配置层级；runtime 与 dokkanWeb 均可省略。"""
 
@@ -160,6 +192,7 @@ class Settings(FileSettings):
     agents: AgentSettings
     skills_directory: NonEmptyText | None = None
     dokkan_web: DokkanWebSettings | None = None
+    qq: QqSettings | None = None
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
 
     @model_validator(mode="after")
@@ -171,6 +204,10 @@ class Settings(FileSettings):
         providers = self.resolved_providers()
         if self.default_provider_id is not None and self.default_provider_id not in providers:
             raise ValueError("defaultProviderId 必须引用已配置的供应商")
+        if self.qq is not None and self.qq.profile_id is not None:
+            profile_ids = {profile.id for profile in self.agents.profiles}
+            if self.qq.profile_id not in profile_ids:
+                raise ValueError("qq.profileId 必须引用已配置的模型")
         for profile in self.agents.profiles:
             if profile.provider_id is not None and profile.provider_id not in providers:
                 raise ValueError(f"模型 {profile.id} 的 providerId 必须引用已配置的供应商")

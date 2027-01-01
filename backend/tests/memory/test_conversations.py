@@ -52,6 +52,7 @@ class ControlledModel:
         self.release = asyncio.Event()
         release = self.release
         release.set()
+        self.unavailable: set[str] = set()
         self.fail = False
         self.closed = 0
 
@@ -69,6 +70,8 @@ class ControlledModel:
             await release.wait()
             reasoning_delta = ReasoningDelta('公开摘要')
             yield reasoning_delta
+            if request.model in self.unavailable:
+                raise ModelUnavailableError('额度耗尽')
             content_delta = ContentDelta('回答')
             yield content_delta
             if self.fail:
@@ -83,8 +86,8 @@ class ControlledModel:
             self.closed += 1
 
 
-def build_service(repository: SqliteConversationRepository, model: ControlledModel, client: DokkanWebClient | None = None) -> ConversationService:
-    run_profile = RunProfile('a', 'model-a')
+def build_service(repository: SqliteConversationRepository, model: ControlledModel, client: DokkanWebClient | None = None, fallback: str | None = None) -> ConversationService:
+    run_profile = RunProfile('a', 'model-a', fallback_profile_id=fallback)
     run_profile_2 = RunProfile('b', 'model-b')
     profiles = ProfileCatalog((run_profile, run_profile_2), 'a')
     catalog = FilesystemSkillCatalog(())
@@ -355,6 +358,9 @@ async def test_calc_state_failure_rolls_back_reply_profile_and_request(tmp_path:
 
 
 class PanelModel(ControlledModel):
+    tool_name = 'calc_card_panel'
+    search_first = False
+
     def __init__(self, arguments: str) -> None:
         ControlledModel.__init__(self)
         self.arguments = arguments
@@ -363,7 +369,11 @@ class PanelModel(ControlledModel):
         requests = self.requests
         requests.append(request)
         if request.messages[-1].role == MessageRole.USER:
-            call = ToolCall('panel', 'calc_card_panel', self.arguments)
+            if self.search_first:
+                search = ToolCall('search', 'search_cards', '{"keyword":"目标卡"}')
+                search_ready = ToolCallReady(search)
+                yield search_ready
+            call = ToolCall('panel', self.tool_name, self.arguments)
             ready = ToolCallReady(call)
             yield ready
             end = ModelCompleted('tool_calls')
@@ -424,18 +434,134 @@ async def test_panel_switch_restores_card_without_previous_boss(tmp_path: Path) 
     updated = {**card_a, 'ki': 18}
     response = {'panelResult': {'attackResult': {'finalValue': 100}}, 'translatedPanelRequest': {}, 'combatSnapshot': {}}
     first = {**card_a, 'damageCheck': {'bossMapId': 7}}
-    post.side_effect = [{**response, 'semanticRequest': state} for state in (first, card_b, updated)]
+    # 换卡先查到目标，再验证各卡面板独立恢复。
+    post.side_effect = [
+        {**response, 'semanticRequest': first}, {'items': [{'cardId': 99, 'cardName': '乙'}]},
+        {**response, 'semanticRequest': card_b}, {'items': [{'cardId': 42, 'cardName': '甲'}]},
+        {**response, 'semanticRequest': updated},
+    ]
     arguments = ['{"card_id":42,"boss_map_id":7}', '{"card_id":99,"patch_previous":true}', '{"card_id":42,"patch_previous":true,"ki":18}']
     turns = enumerate(arguments, start=1)
     for index, raw in turns:
         model = PanelModel(raw)
+        model.search_first = index > 1
         service = build_service(repository, model, client)
         command = ConversationCommand('s', f'r{index}', '计算')
         await service.chat(command)
-    assert post.await_args_list[1].args[1] == {'cardId': 99}
+    assert post.await_args_list[2].args[1] == {'cardId': 99}
     post.assert_awaited_with('/agent/calc/evaluate', updated)
     memory = await repository.get_working_memory('s')
+    assert memory is not None
     assert memory.turn_index == 3 and memory.active_card_id == 42
     assert memory.active_boss is None
     assert memory.card_calc_states[42].semantic_request == updated
     assert memory.card_calc_states[99].semantic_request == card_b
+
+
+async def test_fallback_after_reasoning_commits_once(tmp_path: Path) -> None:
+    database = tmp_path / 'sessions.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    model = ControlledModel()
+    model.unavailable = {'model-a'}
+    service = build_service(repository, model, fallback='b')
+    command = ConversationCommand('s', 'r1', '问题', 'a')
+    reply = await service.chat(command)
+    replay = await service.chat(command)
+    assert reply.content == '回答'
+    assert replay == reply
+    models = [request.model for request in model.requests]
+    assert models == ['model-a', 'model-b']
+
+
+async def test_qq_idle_archives_topic_and_omits_old_history(tmp_path: Path) -> None:
+    database = tmp_path / 'qq.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    model = ControlledModel()
+    service = build_service(repository, model)
+    first = ConversationCommand('qq_123', 'first', '旧消息 cardId=1034201')
+    await service.chat(first)
+    memory = await repository.get_working_memory('qq_123')
+    assert memory and memory.active_thread and memory.active_thread.last_activity_ms > 0
+    memory.active_thread.last_activity_ms = 1
+    await repository.save_working_memory('qq_123', memory)
+    second = ConversationCommand('qq_123', 'second', '新消息')
+    await service.chat(second)
+    updated = await repository.get_working_memory('qq_123')
+    assert updated and updated.active_thread is None
+    assert updated.archived_threads[0]['subject_card_id'] == 1034201
+    sent = ''.join(message.content for message in model.requests[-1].messages)
+    assert '旧消息' not in sent and '1034201' not in sent
+    history = await service.history('qq_123')
+    assert history[0].content == first.message
+    model.fail = True
+    failed = ConversationCommand('qq_123', 'failed', '私密内容')
+    failure = pytest.raises(ModelUnavailableError)
+    with failure:
+        await service.chat(failed)
+    trace = await service.trace('failed')
+    assert trace and trace.status == 'failed' and trace.error_type == 'ModelUnavailableError'
+    assert trace.model_calls == 1 and trace.turn_index == 3
+    text = str(trace)
+    assert '私密内容' not in text and '模拟网络失败' not in text
+
+
+async def test_trace_failure_rolls_back_whole_reply(tmp_path: Path) -> None:
+    database = tmp_path / 'trace-atomic.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    connection = sqlite3.connect(database)
+    with connection:
+        connection.execute("CREATE TRIGGER reject_success BEFORE INSERT ON agent_turn_traces WHEN json_extract(NEW.trace_json, '$.status') = 'succeeded' BEGIN SELECT RAISE(ABORT, 'trace failure'); END")
+    connection.close()
+    model = ControlledModel()
+    service = build_service(repository, model)
+    command = ConversationCommand('s', 'r', 'cardId=1034901')
+    failure = pytest.raises(ConversationStorageError)
+    with failure:
+        await service.chat(command)
+    messages = await service.history('s')
+    memory = await repository.get_working_memory('s')
+    trace = await service.trace('r')
+    transcripts = await repository.list_transcripts('s')
+    assert not transcripts
+    assert not messages and memory is None
+    assert trace and trace.status == 'failed' and trace.subject_card_id == 1034901
+
+
+async def test_failed_tool_transcript_follows_only_current_topic(tmp_path: Path) -> None:
+    database = tmp_path / 'transcripts.sqlite'
+    await migrate_database(database)
+    repository = SqliteConversationRepository(database)
+    client = create_autospec(DokkanWebClient, instance=True)
+    model = PanelModel('{"card_id":"1034901","unexpected":"private"}')
+    model.tool_name = 'get_card_detail'
+    service = build_service(repository, model, client)
+    first = ConversationCommand('s', 'first', '查这张卡')
+    await service.chat(first)
+    reopened = SqliteConversationRepository(database)
+    records = await reopened.list_transcripts('s')
+    record, = records
+    call, = record.calls
+    assert record.topic_id and record.user_text == first.message and record.assistant_text == '已计算'
+    assert call.tool_name == 'get_card_detail' and not call.ok and call.error_code == 'INVALID_ARGUMENTS'
+    assert call.arg_keys == ('card_id',)
+    retry_model = ControlledModel()
+    restarted = build_service(reopened, retry_model, client)
+    retry = ConversationCommand('s', 'retry', '再查一下')
+    await restarted.chat(retry)
+    sent, = retry_model.requests
+    assert sent.messages[:2] == model.requests[0].messages[:2]
+    assert sent.messages[2].content == first.message
+    assert 'INVALID_ARGUMENTS' in sent.messages[-2].content and 'get_card_detail' in sent.messages[-2].content
+    assert sent.messages[-1].content == retry.message
+    switch = ConversationCommand('s', 'switch', 'cardId=42')
+    await restarted.chat(switch)
+    follow = ConversationCommand('s', 'follow', '再查一下')
+    await restarted.chat(follow)
+    for request in retry_model.requests[1:]:
+        contents = ''.join(message.content for message in request.messages)
+        assert 'INVALID_ARGUMENTS' not in contents and first.message not in contents
+    previous = await reopened.list_transcripts('s', record.topic_id, limit=1)
+    assert previous[0].turn_index == 2

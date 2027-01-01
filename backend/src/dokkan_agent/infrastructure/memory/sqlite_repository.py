@@ -20,8 +20,12 @@ from dokkan_agent.domain.conversation.models import (
     ConversationCommand,
     RequestStatus,
 )
-from dokkan_agent.domain.conversation.ports import HistoryMessage, RequestRecord
-from dokkan_agent.domain.memory.models import SessionWorkingMemory
+from dokkan_agent.domain.conversation.ports import HistoryMessage, ReplyState, RequestRecord
+from dokkan_agent.domain.memory.models import (
+    SessionWorkingMemory,
+    TurnTraceRecord,
+    TurnTranscriptRecord,
+)
 from dokkan_agent.domain.tool.models import JsonValue
 from dokkan_agent.infrastructure.memory.codec import (
     decode_reply,
@@ -232,8 +236,83 @@ class SqliteConversationRepository:
         sql = "INSERT OR REPLACE INTO conversation_working_memory(session_id, memory_json, updated_at_ms) VALUES (?, ?, ?)"
         await connection.execute(sql, (session_id, payload, timestamp))
 
-    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: dict[str, JsonValue] | None = None, working_memory: SessionWorkingMemory | None = None) -> None:
+    async def _write_trace(self, connection: aiosqlite.Connection, trace: TurnTraceRecord) -> None:
+        data = trace.to_dict()
+        payload = json.dumps(data, allow_nan=False, separators=(',', ':'))
+        sql = 'INSERT OR REPLACE INTO agent_turn_traces(session_id, request_id, turn_index, trace_json, created_at_ms) VALUES (?, ?, ?, ?, ?)'
+        values = (trace.session_id, trace.request_id, trace.turn_index, payload, trace.created_at_ms)
+        await connection.execute(sql, values)
+
+    async def save_turn_trace(self, trace: TurnTraceRecord) -> None:
+        transaction = self._connection(write=True)
+        async with transaction as connection:
+            await self._write_trace(connection, trace)
+
+    async def _read_traces(self, sql: str, params: tuple[str, ...] | tuple[str, int]) -> tuple[TurnTraceRecord, ...]:
+        reader = self._connection()
+        async with reader as connection:
+            rows = await connection.execute_fetchall(sql, params)
+        records = []
+        try:
+            for row in rows:
+                data = json.loads(row[0])
+                trace = TurnTraceRecord.from_dict(data)
+                records.append(trace)
+        except (ValueError, TypeError, RecursionError):
+            raise ConversationStorageError('轮次诊断记录无效。') from None
+        result = tuple(records)
+        return result
+
+    async def list_turn_traces(self, session_id: str, limit: int = 10) -> tuple[TurnTraceRecord, ...]:
+        sql = 'SELECT trace_json FROM agent_turn_traces WHERE session_id=? ORDER BY created_at_ms DESC, rowid DESC LIMIT ?'
+        records = await self._read_traces(sql, (session_id, limit))
+        return records
+
+    async def get_turn_trace(self, request_id: str) -> TurnTraceRecord | None:
+        sql = 'SELECT trace_json FROM agent_turn_traces WHERE request_id=? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1'
+        records = await self._read_traces(sql, (request_id,))
+        return records[0] if records else None
+
+    async def list_transcripts(self, session_id: str, topic_id: str | None = None, limit: int = 6) -> tuple[TurnTranscriptRecord, ...]:
+        # 先按话题取最新若干轮，再按时间正序交给上下文。
+        sql = 'SELECT transcript_json FROM agent_turn_transcripts WHERE session_id=?'
+        params: tuple[str | int, ...] = (session_id,)
+        if topic_id is not None:
+            sql += ' AND topic_id=?'
+            params += (topic_id,)
+        sql += ' ORDER BY turn_index DESC LIMIT ?'
+        reader = self._connection()
+        async with reader as connection:
+            rows = await connection.execute_fetchall(sql, params + (limit,))
+        records = []
+        try:
+            fetched = list(rows)
+            ordered = reversed(fetched)
+            for row in ordered:
+                data = json.loads(row[0])
+                record = TurnTranscriptRecord.from_dict(data)
+                records.append(record)
+        except (ValueError, TypeError, RecursionError):
+            raise ConversationStorageError('规范轮次记录无效。') from None
+        result = tuple(records)
+        return result
+
+    async def _write_transcript(self, connection: aiosqlite.Connection, record: TurnTranscriptRecord) -> None:
+        data = record.to_dict()
+        payload = json.dumps(data, ensure_ascii=False)
+        sql = 'INSERT INTO agent_turn_transcripts(session_id, turn_index, topic_id, transcript_json, created_at_ms) VALUES (?, ?, ?, ?, ?)'
+        values = (record.session_id, record.turn_index, record.topic_id, payload, record.created_at_ms)
+        await connection.execute(sql, values)
+
+    async def commit_reply(self, command: ConversationCommand, reply: AssistantReply, calc_state: ReplyState | dict[str, JsonValue] | None = None, trace: TurnTraceRecord | None = None) -> None:
         """原子保存消息、Profile、可重放结果、计算态和工作记忆；None 保留原值。"""
+        working_memory = None
+        transcript = None
+        match calc_state:
+            case ReplyState():
+                transcript = calc_state.transcript
+                working_memory = calc_state.working_memory
+                calc_state = calc_state.calc_state
         connection_context = self._connection(write=True)
         async with connection_context as connection:
             record = await self._read_request(connection, command)
@@ -275,6 +354,15 @@ class SqliteConversationRepository:
                 await self._write_calc_state(connection, command.session_id, calc_state)
             if working_memory is not None:
                 await self._write_working_memory(connection, command.session_id, working_memory)
+
+            if transcript is not None:
+                if transcript.session_id != command.session_id:
+                    raise ConversationStorageError('规范轮次会话不匹配。')
+                await self._write_transcript(connection, transcript)
+            if trace is not None:
+                if trace.session_id != command.session_id or trace.request_id != command.request_id:
+                    raise ConversationStorageError('诊断记录与请求不匹配。')
+                await self._write_trace(connection, trace)
 
     async def fail_request(self, command: ConversationCommand, status: RequestStatus, error_code: str) -> None:
         if status not in {RequestStatus.FAILED, RequestStatus.INTERRUPTED}:

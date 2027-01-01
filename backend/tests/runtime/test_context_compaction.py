@@ -3,28 +3,44 @@
 import json
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 from dokkan_agent.application.runtime.context import RunContext
-from dokkan_agent.application.runtime.context_builder import ContextBuilder, context_characters, tool_result_message
-from dokkan_agent.application.runtime.history_compactor import MAX_SUMMARY_CHARS, build_rolling_summary
+from dokkan_agent.application.runtime.context_builder import (
+    ContextBuilder,
+    context_characters,
+    tool_result_message,
+)
+from dokkan_agent.application.runtime.history_compactor import (
+    MAX_SUMMARY_CHARS,
+    build_rolling_summary,
+)
 from dokkan_agent.application.runtime.models import RunInput, RunProfile
-from dokkan_agent.application.runtime.tool_projector import COMPACT_THRESHOLD_CHARS, compact_superseded_tool_messages, project_tool_result_for_model
+from dokkan_agent.application.runtime.tool_projector import (
+    COMPACT_THRESHOLD_CHARS,
+    compact_superseded_tool_messages,
+    project_tool_result_for_model,
+)
 from dokkan_agent.application.skill.service import SkillService
 from dokkan_agent.application.tool.registry import ToolRegistry
 from dokkan_agent.domain.agent.budget import RunBudget, RunLimits
 from dokkan_agent.domain.agent.models import MessageRole, ModelMessage
-from dokkan_agent.domain.conversation.models import AssistantReply, ConversationCommand, ConversationTurn
+from dokkan_agent.domain.conversation.models import (
+    AssistantReply,
+    ConversationCommand,
+    ConversationTurn,
+)
 from dokkan_agent.domain.memory.models import BossEntityBrief, CardEntityBrief, SessionWorkingMemory
-from dokkan_agent.domain.tool.models import ToolResult
+from dokkan_agent.domain.tool.models import JsonValue, ToolResult
 from dokkan_agent.infrastructure.skill.filesystem_catalog import FilesystemSkillCatalog
 
 
 def test_panel_tool_projection_strips_steps_and_parameters_without_mutating_ui_payload() -> None:
     phases = ('preAction', 'preActionOnHit', 'postActionGuaranteed', 'postActionMax')
     damages = ('takenResult', 'preActionTakenResult', 'dealtResult')
-    steps = ['详细计算过程' * 200]
+    steps: list[JsonValue] = ['详细计算过程' * 200]
     primary = {'skillId': 77, 'role': 'PRIMARY', 'name': '协同作战', 'conditionDescription': '有贝吉塔'}
-    data = {
+    data: dict[str, Any] = {
         'attackResult': {'finalValue': 900, 'steps': steps},
         'superAttacks': [{**primary, 'panelResult': {'finalValue': 900, 'steps': steps}}],
         'defenseResult': {'finalValue': 500, 'steps': steps},
@@ -36,7 +52,7 @@ def test_panel_tool_projection_strips_steps_and_parameters_without_mutating_ui_p
     result = ToolResult('calc', 'calc_card_panel', {'ok': True, 'data': data, 'parameters': {'effects': steps}})
     original = deepcopy(result.payload)
     projected = project_tool_result_for_model(result)
-    expected = {
+    expected: dict[str, Any] = {
         **data, 'attackResult': {'finalValue': 900}, 'defenseResult': {'finalValue': 500},
         'superAttacks': [{**primary, 'panelResult': {'finalValue': 900}}],
         'defenseBreakdown': {key: {'finalValue': 300} for key in phases},
@@ -58,7 +74,7 @@ def test_panel_tool_projection_strips_steps_and_parameters_without_mutating_ui_p
 
 
 def test_search_and_detail_projection_removes_ui_icon_noise() -> None:
-    card = {'cardId': 1, 'name': '悟空'}
+    card: dict[str, Any] = {'cardId': 1, 'name': '悟空'}
     item = {**card, 'cardIcon': 'icon'}
     search = ToolResult('s', 'search_cards', {'data': {'items': [item, {'cardId': 2, 'cardIcon': 'other'}]}})
     detail = ToolResult('d', 'get_card_detail', {'data': {**item, 'bannerUrl': 'banner', 'artUrl': 'art'}})
@@ -67,7 +83,11 @@ def test_search_and_detail_projection_removes_ui_icon_noise() -> None:
     assert results.payload == {'data': {'items': [card, {'cardId': 2}]}}
     assert info.payload == {'data': card}
     assert item['cardIcon'] == 'icon'
-    assert detail.payload['data']['artUrl'] == 'art'
+    match detail.payload:
+        case {'data': {'artUrl': 'art'}}:
+            pass
+        case _:
+            raise AssertionError('原始卡图丢失')
 
 
 def test_compact_superseded_tool_messages_only_folds_older_large_search_results() -> None:
